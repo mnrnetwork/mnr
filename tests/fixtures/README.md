@@ -1,7 +1,6 @@
 # Recorded monerod fixtures
 
-Real monerod RPC responses used by the Stage 1 test suites (goal #2252,
-plan §8). No fixture here was hand-written or synthesised; each one is a
+Real monerod RPC responses used by the Stage 1 test suites (plan §8). No fixture here was hand-written or synthesised; each one is a
 verbatim response body captured from a running daemon.
 
 ## `stagenet/`

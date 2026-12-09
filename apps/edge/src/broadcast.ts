@@ -55,6 +55,7 @@ export async function broadcastRawTransaction(
   fallbackNodesList: NodeHealth[],
   /** Legacy path the tx write is posted to (monerod serves it there). */
   wirePath = '/send_raw_transaction',
+  opts: { legacy?: boolean; rpcId?: unknown } = {},
 ): Promise<BroadcastOutcome> {
   const ranked = rankNodes(snapshot, false);
   const targets = ranked.length > 0 ? ranked : fallbackNodesList;
@@ -100,7 +101,16 @@ export async function broadcastRawTransaction(
     } catch {
       parsed = undefined;
     }
-    const rpcResult = (parsed as { result?: MoneroSendResult } | undefined)?.result;
+    // monerod's legacy /send_raw_transaction returns a flat object
+    // ({status: "OK", ...}); also accept JSON-RPC wrapped {result: {status: "OK"}}
+    // for mocks/proxies that wrap it.
+    const obj = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : undefined;
+    const rpcResult: MoneroSendResult | undefined =
+      obj && obj.result && typeof obj.result === 'object'
+        ? (obj.result as MoneroSendResult)
+        : obj && typeof obj.status === 'string'
+          ? (obj as MoneroSendResult)
+          : undefined;
     if (res.ok && rpcResult?.status === 'OK') {
       okNodes.push(targets[i]);
       firstResult ??= rpcResult;
@@ -111,8 +121,16 @@ export async function broadcastRawTransaction(
   }
 
   if (okNodes.length > 0 && firstResult) {
-    // success: ≥1 node accepted; body is that node's result, verbatim
-    const res = jsonResponse(200, { jsonrpc: '2.0', result: firstResult }, {
+    // success: ≥1 node accepted; preserve legacy flat body for legacy callers
+    // and JSON-RPC 2.0 envelope for /json_rpc callers.
+    const payload = opts.legacy
+      ? firstResult
+      : {
+          jsonrpc: '2.0',
+          ...(opts.rpcId !== undefined ? { id: opts.rpcId } : {}),
+          result: firstResult,
+        };
+    const res = jsonResponse(200, payload, {
       'mnr-relayed': `${okNodes.length}/${targets.length}`,
       'mnr-upstream': okNodes[0].id,
       'mnr-verify': broadcastVerifyState(snapshot, okNodes),

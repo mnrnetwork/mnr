@@ -110,8 +110,6 @@ The figures above and on the marketing site are the committed design. This table
 | Pro allowance | 10M work units / month | 500,000 requests / day, request-counted (no WU) | `apps/edge/src/types.ts:33` |
 | WU metering | 1 light request = 1 WU, 20 WU per MB of stream | Not implemented: no work-unit accounting in `apps/edge` or `services/billing` | grep `work.unit|work_unit|WU` over both trees is empty |
 | Stream concurrency | Free 1, Pro 3 concurrent sync streams | Not enforced: no per-tenant stream counter in the Worker | `apps/edge/src/index.ts` `dispatchStream` (no gate) |
-| Legacy `/get_height` | in the in-scope daemon set | absent from the method table; falls to `DENY_FALLBACK` | `apps/edge/src/methods.ts:223-228` (table registers `get_height` legacy only as un-prefixed; legacy dispatch names it `'/get_height'`) |
-| Legacy `/getinfo` | in the in-scope daemon set | absent from the table; falls to `DENY_FALLBACK` | same |
 | Aggregate metrics | 90 d retention | Not collected: `ANALYTICS` binding unset | `apps/edge/src/metrics.ts`; `wrangler.toml:60` |
 | Error samples | 1% sampled, 7 d | Not collected: no sampling code | `apps/edge/src` (no sampler) |
 | Availability measurement | 30 s / 3 regions / 3 calls, 3 s threshold | per-minute / 1 vantage, `/get_height` + `/healthz`, 8 s timeout + one 5 s retry, up+degraded+stale counted available | `mnr.network/src/status.ts` |

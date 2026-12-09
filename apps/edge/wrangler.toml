@@ -57,5 +57,7 @@ NODE_URLS = "https://node-a.INTERNAL_DOMAIN,https://node-b.INTERNAL_DOMAIN,https
 # Secrets (set with `wrangler secret put`, never committed):
 #   ACCESS_CLIENT_ID / ACCESS_CLIENT_SECRET — Cloudflare Access service token
 #   forwarded to the nodes via the tunnel (plan §3.4 header allow-list).
+#   EDGE_SERVICE_TOKEN — bearer secret authenticating services/billing calls
+#   to the internal /provision and /kv/:key routes (plan §5).
 # Optional: an Analytics Engine dataset binding named ANALYTICS for the
 # aggregate-only metrics in src/metrics.ts (plan §3.6).

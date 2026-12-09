@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // tests/chaos/tunnel-standin.mjs — hermetic stand-in for the socat/cloudflared
-// tunnels used by the chaos scenarios (goal #2252 §8, fact #3450 plan).
+// tunnels used by the chaos scenarios (plan §8).
 // A raw TCP forwarder: accepts connections on a local listen port and pipes
 // bytes to the fixture node's direct RPC port. No docker image, no Cloudflare
 // credentials. Started/killed by tests/chaos/_lib.sh (chaos_tunnel_start /

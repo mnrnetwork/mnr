@@ -55,8 +55,8 @@ import { KV_KEYS, type Env, type HealthSnapshot, type NodeHealth } from './types
 import { HEALTH_PROBER_ID } from './do/HealthProber';
 
 // wrangler resolves DO bindings by re-exporting the classes from the
-// entrypoint (fact 2388: `wrangler dev` failed with "not exported in your
-// entrypoint file: GatewayState, HealthProber, TenantDO").
+// entrypoint (`wrangler dev` requires GatewayState, HealthProber, TenantDO
+// to be exported here).
 export { GatewayState } from './do/GatewayState';
 export { HealthProber, rearmFromCron } from './do/HealthProber';
 export { TenantDO } from './do/TenantDO';
@@ -81,6 +81,7 @@ export interface CtxLike {
     method: string;
     header(name: string): string | undefined;
     json<T = unknown>(): Promise<T>;
+    arrayBuffer?(): Promise<ArrayBuffer>;
   };
   /**
    * Hono v5 exposes `executionCtx` (the getter throws when absent); keep the
@@ -133,6 +134,11 @@ export function createApp(opts: {
     }
     return c.text('ok', 200);
   });
+
+  // Internal billing provisioning + same-colo KV read-back routes (plan §5),
+  // protected by EDGE_SERVICE_TOKEN (Bearer). Never exposed to wallet tokens.
+  app.post('/provision', (c) => handleInternalProvision(c as unknown as CtxLike));
+  app.get('/kv/:key', (c) => handleInternalKvGet(c as unknown as CtxLike, c.req.param('key')));
 
   // /v1/<token>/<method> — path-token form (json_rpc and legacy paths)
   app.all('/v1/:token/*', (c) => handle(c as unknown as CtxLike, now, cache));
@@ -228,13 +234,12 @@ async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promi
       const hit = await cache.match(ck);
       if (hit) {
         // workerd serves caches.default hits with IMMUTABLE headers, so
-        // clone()+set() throws ("Can't modify immutable headers", seen in the
-        // wrangler dev log during the fixture smoke run). Copy the headers
-        // into a fresh mutable set on a new Response; the stored copy stays
-        // untouched in the cache for the next hit.
+        // clone()+set() throws ("Can't modify immutable headers"). Copy the
+        // headers into a fresh mutable set on a new Response; the stored copy
+        // stays untouched in the cache for the next hit.
         const headers = new Headers(hit.headers);
         headers.set('mnr-cache', 'hit');
-        headers.set('mnr-verify', 'none');
+        if (!headers.has('mnr-verify')) headers.set('mnr-verify', 'none');
         if (policy.class === Class.Swr) {
           // The stored copy carries max-age=1 (its own freshness); the client
           // still learns the published staleness bound (plan §3.3 SWR row).
@@ -258,12 +263,17 @@ async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promi
     const legacy = methodInfo.transport === 'legacy';
     const wirePath = legacy ? methodInfo.wirePath : BROADCAST_WIRE_PATH;
     const body = legacy ? methodInfo.body : unwrapRpcParams(methodInfo.body);
+    const rpcId =
+      !legacy && methodInfo.body && typeof methodInfo.body === 'object'
+        ? (methodInfo.body as RpcBody).id
+        : undefined;
     const out = await broadcastRawTransaction(
       c.env,
       snapshot,
       body,
       fallbackNodes(c.env),
       wirePath,
+      { legacy, rpcId },
     );
     recordMetrics(c.env, { method: policy.method, tenant_handle: handleOf(auth), outcome: 'relay' });
     return out.response;
@@ -287,8 +297,9 @@ async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promi
       : rankedAll;
   const use = ranked.length > 0 ? ranked : rankedAll;
 
+  const keyHash = await hashOf(methodInfo);
   const outcome = await flight.run(
-    `dispatch:${policy.method}:${hashOf(methodInfo)}`,
+    `dispatch:${policy.method}:${keyHash}`,
     () => dispatchOnce(c, policy, methodInfo, use, snap.source, snapshot),
   );
   recordMetrics(c.env, {
@@ -296,6 +307,15 @@ async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promi
     tenant_handle: handleOf(auth),
     outcome: outcome.status >= 500 ? 'error' : 'miss',
   });
+
+  // Build an independent Response per waiter from the buffered bytes so
+  // concurrent SingleFlight callers never share a single-use ReadableStream.
+  const makeClientResponse = () =>
+    new Response(outcome.bodyBytes, {
+      status: outcome.status,
+      statusText: outcome.statusText,
+      headers: new Headers(outcome.headers),
+    });
 
   // cache writes (plan §3.3): IMMUTABLE below the tip−10 safety line — for a
   // range request that means the WHOLE range must sit at or below the line,
@@ -308,33 +328,24 @@ async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promi
       policy.class === Class.ImmutableConditional
     ) {
       if (canCacheImmutableResponse(policy, methodInfo, snapshot)) {
-        const ck = await cacheKeyFor(policy, methodInfo, snapshot);
-        if (ck) {
-          // clone() before the deferred put: wrapping outcome.response.body
-          // would lock the stream and make the client's response unreadable.
-          const toCache = outcome.response.clone();
-          // Stored freshness is max-age=1 (immutable data is re-verified by
-          // the epoch key after a reorg); the client-facing triplet is
-          // re-applied on the hit path.
-          toCache.headers.set('cache-control', hitCacheControl());
-          waitUntilFor(
-            c,
-            cache.put(ck, toCache, { ttlSeconds: 2_592_000 }).catch(() => undefined),
-          );
-        }
+        const ck = cacheKey(snapshot.epoch ?? 0, policy.method, keyHash);
+        const toCache = makeClientResponse();
+        toCache.headers.set('cache-control', hitCacheControl());
+        waitUntilFor(
+          c,
+          cache.put(ck, toCache, { ttlSeconds: 2_592_000 }).catch(() => undefined),
+        );
       }
     } else if (policy.class === Class.Swr) {
-      const ck = await cacheKeyFor(policy, methodInfo, snapshot);
-      if (ck) {
-        const toCache = outcome.response.clone();
-        // The stored entry must expire after 1 s so the next request
-        // revalidates; the client keeps the published 1/5/15 triplet.
-        toCache.headers.set('cache-control', hitCacheControl());
-        waitUntilFor(c, cache.put(ck, toCache, { ttlSeconds: 1 }).catch(() => undefined));
-      }
+      const ck = cacheKey(snapshot.epoch ?? 0, policy.method, keyHash);
+      const toCache = makeClientResponse();
+      // The stored entry must expire after 1 s so the next request
+      // revalidates; the client keeps the published 1/5/15 triplet.
+      toCache.headers.set('cache-control', hitCacheControl());
+      waitUntilFor(c, cache.put(ck, toCache, { ttlSeconds: 1 }).catch(() => undefined));
     }
   }
-  return outcome.response;
+  return makeClientResponse();
 }
 
 /** JSON-RPC methods whose params are a {start_height,end_height} range. */
@@ -386,8 +397,10 @@ function rangeBounds(body: unknown): { start: number; end: number } | null {
 }
 
 interface DispatchResult {
-  response: Response;
+  bodyBytes: ArrayBuffer;
   status: number;
+  statusText: string;
+  headers: [string, string][];
   ok: boolean;
 }
 
@@ -405,27 +418,39 @@ async function dispatchOnce(
       jsonrpc: '2.0',
       error: { code: -32000, message: 'no healthy nodes' },
     });
-    return { response, status: 503, ok: false };
+    return {
+      bodyBytes: await response.arrayBuffer(),
+      status: 503,
+      statusText: response.statusText,
+      headers: [...response.headers.entries()],
+      ok: false,
+    };
   }
   const path = methodInfo.transport === 'json-rpc' ? '/json_rpc' : methodInfo.wirePath;
-  // Per-response quorum-tip validation (plan §3.3 IMMUTABLE rule, audit
-  // gap G2): only IMMUTABLE and IMMUTABLE-CONDITIONAL bodies carry a block
-  // reference comparable against the snapshot's quorum tip; other classes
-  // keep the 'none' verification state.
+  // Per-response quorum-tip validation (plan §3.3 IMMUTABLE rule): only
+  // IMMUTABLE and IMMUTABLE-CONDITIONAL bodies carry a block reference
+  // comparable against the snapshot's quorum tip; other classes keep 'none'.
   const validate: ResponseValidator | undefined =
     policy.class === Class.Immutable || policy.class === Class.ImmutableConditional
       ? quorumValidator(snapshot)
       : undefined;
+  const reqBody: string | ArrayBuffer | undefined = methodInfo.isBinary
+    ? (methodInfo.rawBody ?? undefined)
+    : methodInfo.body !== null
+      ? JSON.stringify(methodInfo.body)
+      : undefined;
+  const contentType = methodInfo.isBinary ? 'application/octet-stream' : 'application/json';
   const res = await dispatchRead(
     c.env,
     ranked,
     path,
-    { method: 'POST', body: JSON.stringify(methodInfo.body), contentType: 'application/json' },
+    { method: 'POST', body: reqBody, contentType },
     policy.timeout_ms,
     validate,
   );
   let out = res.response;
-  // normalise node-specific fields on SWR results (plan §3.3)
+  // normalise node-specific fields on SWR results (plan §3.3), handling both
+  // JSON-RPC envelopes ({result: {...}}) and flat legacy /get_info payloads.
   if (policy.class === Class.Swr && res.response.ok) {
     try {
       const parsed = (await res.response.clone().json()) as RpcBody & {
@@ -434,6 +459,14 @@ async function dispatchOnce(
       if (parsed && typeof parsed === 'object' && parsed.result && typeof parsed.result === 'object') {
         const norm = normalizeSwrResult(parsed.result);
         out = jsonResponse(res.response.status, { ...parsed, result: norm });
+      } else if (
+        methodInfo.transport === 'legacy' &&
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed)
+      ) {
+        const norm = normalizeSwrResult(parsed as Record<string, unknown>);
+        out = jsonResponse(res.response.status, norm);
       }
     } catch {
       /* not JSON → pass through */
@@ -441,10 +474,6 @@ async function dispatchOnce(
   }
   const fh = new Headers(out.headers);
   fh.set('mnr-upstream', res.node.id);
-  // Actual per-response verification state from dispatchRead ('ok' when a
-  // quorum validator ran and the block matched the tip, 'mismatch' when no
-  // tried node was on-tip, 'none' for non-validated classes) — replaces the
-  // hard-coded 'none' (audit gap G2).
   fh.set('mnr-verify', res.verify);
   // plan §3.3 SWR row: the client is told the published staleness bound
   // (max-age=1, stale-while-revalidate=5, stale-if-error=15) instead of the
@@ -454,12 +483,14 @@ async function dispatchOnce(
   }
   if (snapSource === 'fallback') fh.set('mnr-health', 'stale');
   if (res.retried) fh.set('mnr-failover', '1');
-  const response = new Response(out.body, {
+  const bodyBytes = await out.arrayBuffer();
+  return {
+    bodyBytes,
     status: out.status,
     statusText: out.statusText,
-    headers: fh,
-  });
-  return { response, status: out.status, ok: out.ok };
+    headers: [...fh.entries()],
+    ok: out.ok,
+  };
 }
 
 /** A (height, hash) pair best-effort extracted from a monerod result body. */
@@ -543,6 +574,9 @@ interface MethodInfo {
   /** wire path for legacy endpoints */
   wirePath: string;
   body: unknown;
+  /** preserved raw bytes for binary legacy (.bin) requests */
+  rawBody?: ArrayBuffer | null;
+  isBinary?: boolean;
   error?: Response;
 }
 
@@ -583,13 +617,44 @@ async function extractMethod(c: CtxLike, segs: string[], afterToken: string[], p
     };
   }
   const wire = '/' + (afterToken[0] ?? '');
+  const isBinary = wire.endsWith('.bin');
+  if (typeof c.req.arrayBuffer === 'function') {
+    const raw = await c.req.arrayBuffer();
+    if (isBinary) {
+      return {
+        name: wire,
+        transport: 'legacy',
+        wirePath: wire,
+        body: null,
+        rawBody: raw.byteLength > 0 ? raw : null,
+        isBinary: true,
+      };
+    }
+    let body: unknown = null;
+    if (raw.byteLength > 0) {
+      try {
+        body = JSON.parse(new TextDecoder().decode(raw));
+      } catch {
+        // non-JSON legacy body: preserve raw bytes so payload is never dropped
+        return {
+          name: wire,
+          transport: 'legacy',
+          wirePath: wire,
+          body: null,
+          rawBody: raw,
+          isBinary: true,
+        };
+      }
+    }
+    return { name: wire, transport: 'legacy', wirePath: wire, body };
+  }
   let body: unknown = null;
   try {
     body = await c.req.json();
   } catch {
-    // binary or empty body is fine for legacy endpoints
+    // empty body is fine for legacy endpoints
   }
-  return { name: wire, transport: 'legacy', wirePath: wire, body };
+  return { name: wire, transport: 'legacy', wirePath: wire, body, isBinary };
 }
 
 /** prune=true lets the pruned node participate in stream routing (plan §3.3). */
@@ -601,7 +666,17 @@ async function dispatchStream(c: CtxLike, nodes: NodeHealth[], methodInfo: Metho
   if (nodes.length === 0) {
     return jsonResponse(503, { jsonrpc: '2.0', error: { code: -32000, message: 'no healthy nodes' } });
   }
-  const headers = nodeHeaders(c.env, methodInfo.body !== null ? 'application/json' : undefined);
+  const streamContentType = methodInfo.isBinary
+    ? 'application/octet-stream'
+    : methodInfo.body !== null
+      ? 'application/json'
+      : undefined;
+  const streamBody: string | ArrayBuffer | undefined = methodInfo.isBinary
+    ? (methodInfo.rawBody ?? undefined)
+    : methodInfo.body !== null
+      ? JSON.stringify(methodInfo.body)
+      : undefined;
+  const headers = nodeHeaders(c.env, streamContentType);
   const path = methodInfo.wirePath + url.search;
   for (let i = 0; i < Math.min(2, nodes.length); i++) {
     const node = nodes[i];
@@ -610,7 +685,7 @@ async function dispatchStream(c: CtxLike, nodes: NodeHealth[], methodInfo: Metho
       path,
       {
         method: 'POST',
-        body: methodInfo.body !== null ? JSON.stringify(methodInfo.body) : undefined,
+        body: streamBody,
       },
       60_000,
       headers,
@@ -628,7 +703,7 @@ async function dispatchStream(c: CtxLike, nodes: NodeHealth[], methodInfo: Metho
 
 async function cacheKeyFor(policy: Policy, methodInfo: MethodInfo, snapshot: HealthSnapshot | null): Promise<string | null> {
   const epoch = snapshot?.epoch ?? 0;
-  return cacheKey(epoch, policy.method, hashOf(methodInfo));
+  return cacheKey(epoch, policy.method, await hashOf(methodInfo));
 }
 
 /**
@@ -664,12 +739,103 @@ function requestedHeight(methodInfo: MethodInfo): number | null {
   return null;
 }
 
-function hashOf(methodInfo: MethodInfo): string {
-  // stable-ish content hash for single-flight/cache keys; not cryptographic
-  const s = JSON.stringify(methodInfo.body ?? null) + methodInfo.name;
-  let h = 0;
-  for (let i = 0; i < s.length; i++) h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
-  return (h >>> 0).toString(16);
+/** Cryptographic SHA-256 hex digest for cache and single-flight keys. */
+async function hashOf(methodInfo: MethodInfo): Promise<string> {
+  const enc = new TextEncoder();
+  const prefix = enc.encode(`${methodInfo.name}\0`);
+  const payload =
+    methodInfo.isBinary && methodInfo.rawBody
+      ? new Uint8Array(methodInfo.rawBody)
+      : enc.encode(JSON.stringify(methodInfo.body ?? null));
+  const combined = new Uint8Array(prefix.byteLength + payload.byteLength);
+  combined.set(prefix, 0);
+  combined.set(payload, prefix.byteLength);
+  const digest = await crypto.subtle.digest('SHA-256', combined);
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+const KV_TOKEN_KEY_RE = /^tok:[0-9a-f]{64}$/;
+
+/** Constant-time Bearer check against EDGE_SERVICE_TOKEN for internal routes. */
+async function verifyServiceBearer(env: Env, authorization: string | null): Promise<Response | null> {
+  const expected = env.EDGE_SERVICE_TOKEN;
+  if (!expected) {
+    return jsonResponse(503, { error: 'internal route not configured' });
+  }
+  if (!authorization?.startsWith('Bearer ')) {
+    return jsonResponse(401, { error: 'unauthorized' });
+  }
+  const presented = authorization.slice(7);
+  const enc = new TextEncoder();
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest('SHA-256', enc.encode(presented)),
+    crypto.subtle.digest('SHA-256', enc.encode(expected)),
+  ]);
+  const va = new Uint8Array(a);
+  const vb = new Uint8Array(b);
+  let diff = 0;
+  for (let i = 0; i < va.length; i++) diff |= va[i] ^ vb[i];
+  if (diff !== 0) {
+    return jsonResponse(401, { error: 'unauthorized' });
+  }
+  return null;
+}
+
+/** POST /provision — internal billing route forwarding to TenantDO (plan §5). */
+async function handleInternalProvision(c: CtxLike): Promise<Response> {
+  const denied = await verifyServiceBearer(c.env, c.req.header('authorization') ?? null);
+  if (denied) return denied;
+  let body: { tenant_id?: string; tier?: string; token_hash?: string; valid_until?: number };
+  try {
+    body = await c.req.json();
+  } catch {
+    return jsonResponse(400, { error: 'invalid JSON body' });
+  }
+  if (
+    typeof body?.tenant_id !== 'string' ||
+    body.tenant_id.length === 0 ||
+    typeof body?.token_hash !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(body.token_hash) ||
+    typeof body?.tier !== 'string' ||
+    typeof body?.valid_until !== 'number'
+  ) {
+    return jsonResponse(400, { error: 'invalid provision payload' });
+  }
+  const stub = c.env.TENANT_DO.get(c.env.TENANT_DO.idFromName(body.tenant_id));
+  const res = await stub.fetch('https://tenant-do/provision', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+  clearAuthCache();
+  return new Response(res.body, {
+    status: res.status,
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+  });
+}
+
+/** GET /kv/:key — same-colo read-back of tok:<sha256> records for billing (plan §5). */
+async function handleInternalKvGet(c: CtxLike, rawKey: string): Promise<Response> {
+  const denied = await verifyServiceBearer(c.env, c.req.header('authorization') ?? null);
+  if (denied) return denied;
+  let key: string;
+  try {
+    key = decodeURIComponent(rawKey);
+  } catch {
+    return jsonResponse(400, { error: 'invalid key' });
+  }
+  if (!KV_TOKEN_KEY_RE.test(key)) {
+    return jsonResponse(403, { error: 'forbidden key' });
+  }
+  const val = await c.env.MNR_KV.get(key);
+  if (val === null) {
+    return new Response(null, { status: 404, headers: { 'cache-control': 'no-store' } });
+  }
+  return new Response(val, {
+    status: 200,
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+  });
 }
 
 function handleOf(auth: AuthResult): string {
@@ -715,8 +881,8 @@ export default {
   scheduled: async (_event: ScheduledEvent, env: Env, _ctx: ExecutionContext) => {
     if (!env.HEALTH_PROBER) return;
     try {
-      // Same exported constant as do/HealthProber.rearmFromCron (fact 2379:
-      // 'health-prober' here vs 'global' there addressed two different DOs).
+      // Same exported constant as do/HealthProber.rearmFromCron so both
+      // callers address the exact same HealthProber singleton DO.
       const stub = env.HEALTH_PROBER.get(env.HEALTH_PROBER.idFromName(HEALTH_PROBER_ID));
       await stub.fetch('https://health-prober/rearm', { method: 'POST' });
     } catch {

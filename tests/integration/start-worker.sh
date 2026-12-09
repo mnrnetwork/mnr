@@ -7,7 +7,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
 
 # Resolve the pidfile / persist dir / log against $MNR_ROOT *before* the
 # `cd "$MNR_ROOT/apps/edge"` below, so a relative override can never make this
-# script write worker.log (or worker.pid) inside apps/edge (fact #2637).
+# script write worker.log (or worker.pid) inside apps/edge.
 MNR_WORKER_PIDFILE="$(mnr_abs "$MNR_WORKER_PIDFILE")"
 MNR_PERSIST="$(mnr_abs "$MNR_PERSIST")"
 MNR_WORKER_LOG="$(mnr_abs "$MNR_WORKER_LOG")"

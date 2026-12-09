@@ -1,6 +1,6 @@
 /**
  * Per-response quorum-tip validation tests — Stage 1 plan §3.3 IMMUTABLE
- * rule / audit gap G2 (fact #2612 criterion 7, fact #2603 baseline).
+ * rule (plan §3.3).
  *
  * Contract under test (this intent's edits):
  *  - HealthSnapshot carries `quorum_tip_hash` (src/types.ts), populated by
@@ -322,7 +322,7 @@ describe('per-response quorum-tip validation (gap G2)', () => {
     expect(nodes.calls.map((c) => c.host)).toEqual(['a']); // no retry on SWR
   });
 
-  // ── IMMUTABLE-CONDITIONAL class coverage (fact #3103: the half of the
+  // ── IMMUTABLE-CONDITIONAL class coverage (the half of the
   // validator gate at index.ts policy.class === ImmutableConditional had no
   // class-level test; get_outs is registered legacy-only, methods.ts:152) ──
 

@@ -1,5 +1,5 @@
 /**
- * Recorded-fixture replay tests — goal #2252, Stage 1 plan §8.
+ * Recorded-fixture replay tests — Stage 1 plan §8.
  *
  * These tests exercise the real gateway code against raw monerod responses
  * captured from a live daemon, instead of synthesised payloads:

@@ -7,7 +7,7 @@
 # yaml-and-scripts, dependency-audit) was removed — every job below is unique
 # coverage not present in ci.yml.
 #
-# Security gates (goal #2252) run in ci.yml:
+# Security gates (plan §8) run in ci.yml:
 #   - no token / Authorization / secret value ever reaches a log sink
 #   - header allow-list regression (static + behavioural)
 #   - admin / denied methods resolve to DENY (-32601)

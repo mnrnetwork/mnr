@@ -11,7 +11,7 @@
 #    8787              wrangler dev    (Workers runtime, miniflare)
 # Recorded-fixture stand-ins use 18481/18482/18483: 18081-18083 are published
 # by compose (node RPC) and 18091-18093 by the compose socat tunnels, so the
-# fixture fallback must not bind either range (fact #2637 C1).
+# fixture fallback must not bind either range.
 
 # Resolve a possibly-relative path against $MNR_ROOT. The nightly env block and
 # ad-hoc overrides have historically passed relative run-dir paths, which used

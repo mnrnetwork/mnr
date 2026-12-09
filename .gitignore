@@ -8,5 +8,6 @@ opencode.json
 /relay.toml
 dist/
 
-# node (services/billing)
+# node (services/billing, apps/edge)
 node_modules/
+.wrangler/

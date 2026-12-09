@@ -13,7 +13,7 @@
  * Sovereign tenants get N sharded DOs (`<tenant_id>:<shard>`); the shard
  * count is the caller's choice — this class is shard-agnostic.
  *
- * NOTE for integration (goal #2251 billing): `provision` writes the KV
+ * NOTE for billing integration (plan §5): `provision` writes the KV
  * record itself only if a KV binding is injected via the DO's own env; the
  * billing service is the one that must write KV first (plan §5 sequence).
  */
@@ -61,7 +61,8 @@ export class TenantDO {
       return this.consume(n, daily_quota);
     }
     if (url.pathname === '/state' && request.method === 'GET') {
-      return this.json(this.state ?? { provisioned: false });
+      const s = await this.load();
+      return this.json(s ?? { provisioned: false });
     }
     return this.json({ error: 'not found' }, 404);
   }

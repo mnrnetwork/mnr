@@ -1,5 +1,5 @@
 /**
- * Focused regression for the HealthProber singleton-id defect (fact 2379):
+ * Focused regression for the HealthProber singleton-id contract:
  * the Worker entry's scheduled() cron re-arm and do/HealthProber.ts's
  * rearmFromCron() must address the SAME Durable Object instance. They used
  * to disagree ('health-prober' vs 'global'), so the 1-minute cron could
@@ -35,7 +35,7 @@ function stubEnv(calls: Call[]): Env {
   return { HEALTH_PROBER: namespace } as unknown as Env;
 }
 
-describe('HealthProber cron re-arm addresses one singleton (fact 2379)', () => {
+describe('HealthProber cron re-arm addresses one singleton', () => {
   it('scheduled() and rearmFromCron() resolve the same DO id and POST /rearm', async () => {
     const calls: Call[] = [];
     const env = stubEnv(calls);

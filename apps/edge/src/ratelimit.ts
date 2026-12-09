@@ -93,14 +93,20 @@ export class QuotaLimiter {
       this.states.set(tenantId, st);
     }
     if (st.remaining !== null && st.remaining <= 0) {
-      return { allowed: false, remaining: st.remaining, reset_at: st.reset_at };
+      if (st.reset_at > 0 && now >= st.reset_at) {
+        // Daily window rolled over: clear local exhaustion cache and resume.
+        st.remaining = null;
+        st.reset_at = 0;
+      } else {
+        return { allowed: false, remaining: st.remaining, reset_at: st.reset_at };
+      }
     }
     st.pending += 1;
     // Sovereign: shard across N = ceil(burst_rps/100) DOs, round-robin.
     const shards = tier.name === 'sovereign' ? Math.max(1, Math.ceil(tier.burst_rps / QUOTA_FLUSH_BATCH)) : 1;
     const dueByBatch = st.pending >= QUOTA_FLUSH_BATCH;
     const dueByTime = now - st.last_flush >= QUOTA_FLUSH_INTERVAL_MS;
-    if (shards === 1 || dueByBatch || dueByTime) {
+    if (dueByBatch || dueByTime) {
       const shard = shards === 1 ? 0 : st.next_shard % shards;
       st.next_shard += 1;
       st.last_flush = now;

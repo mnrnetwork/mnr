@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CI security gate (Stage 1 plan §8 / goal #2252).
+"""CI security gate (Stage 1 plan §8).
 
 Proves two properties over EVERY scanned source root — `apps/edge/src` (plan
 §3) and `services/billing/src` (plan §5), see SCAN_ROOTS:

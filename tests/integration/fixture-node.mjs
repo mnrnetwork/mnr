@@ -10,7 +10,7 @@
 // recording; a live nightly uploads genuine stagenet get_info /
 // get_last_block_header responses as an artifact for the unit suite.
 //
-// WIRE CONTRACT (mirrors what production actually sends, fact #2665):
+// WIRE CONTRACT (mirrors what production actually sends):
 //   * every json-rpc method arrives as POST /json_rpc with a JSON-RPC body
 //     (index.ts:297,302) and every legacy method arrives as POST on the
 //     legacy wire path (wirePath = '/' + first path segment), so the legacy
@@ -289,7 +289,7 @@ const server = createServer((req, res) => {
         return;
       }
 
-      // Cloudflare Access in front of the tunnel (fact #2665 dimension (c)):
+      // Cloudflare Access in front of the tunnel:
       // every RPC path requires the service-token pair when MNR_FIXTURE_ACCESS=1.
       if (ACCESS) {
         const id = headers['cf-access-client-id'];

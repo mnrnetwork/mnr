@@ -2,7 +2,7 @@
 # plan §4 flags: --restricted-rpc --rpc-bind-ip 127.0.0.1 --rpc-bind-port 18081
 # --log-level 0 ...; --prune-blockchain ONLY where monero_prune (node-c).
 
-# Node-access contract (plan §4 + fact #2628 gap 2): RPC binds loopback
+# Node-access contract (plan §4): RPC binds loopback
 # :18081 restricted, and the ONLY way in is the cloudflared tunnel ingress
 # rule for that port, which exists only together with the Cloudflare Access
 # service-token application templates (roles/cloudflared/templates/

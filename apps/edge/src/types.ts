@@ -106,6 +106,8 @@ export interface Env {
   /** Cloudflare Access service token sent to nodes (plan §3.4). */
   ACCESS_CLIENT_ID?: string;
   ACCESS_CLIENT_SECRET?: string;
+  /** Service token protecting internal billing /provision and /kv/:key routes (plan §5). */
+  EDGE_SERVICE_TOKEN?: string;
   /** Fallback node URLs (comma separated) for the stale-snapshot path. */
   NODE_URLS?: string;
   /** Tier table override (wrangler vars / JSON). */

@@ -204,7 +204,7 @@ export async function dispatchRead(
   env: Env,
   ranked: NodeHealth[],
   path: string,
-  init: { method: 'POST'; body: string; contentType?: string },
+  init: { method: 'POST'; body?: string | ArrayBuffer; contentType?: string },
   timeoutMs: number,
   validate?: ResponseValidator,
 ): Promise<DispatchOutcome> {

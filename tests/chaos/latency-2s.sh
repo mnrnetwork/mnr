@@ -74,14 +74,14 @@ else
   # with no loopback bypass (this host: the egress proxy on 127.0.0.1:17890),
   # curl is handed the proxy's own "502 Bad Gateway" for the dead upstream and
   # exits 0 — which used to be read as "the delay-proxy is already serving",
-  # skipping start_helper entirely (finding #3634, trace of fact #3639).
+  # skipping start_helper entirely.
   proxy_code="$(curl -s -o /dev/null --noproxy '*' -w '%{http_code}' --max-time 8 \
     "http://127.0.0.1:${MNR_LATENCY_PROXY_PORT}/get_info" || true)"
   if [ "$proxy_code" != "200" ]; then
     wait_unreachable "$MNR_NODE_A_URL/get_info" 30 || true
     start_helper delay-proxy -- node "$MNR_ROOT/tests/chaos/delay-proxy.mjs" \
       --listen "$MNR_LATENCY_PROXY_PORT" --target "$MNR_LATENCY_PROXY_TARGET" --delay-ms 2000
-    # Root-cause instrumentation (fact #3584): capture an immediate death and
+    # Capture an immediate death and
     # the helper's exit status BEFORE the readiness poll can mask it.
     helper_pid="$(cat "$MNR_RUN_DIR/helper-delay-proxy.pid" 2>/dev/null || true)"
     if [ -n "$helper_pid" ] && ! kill -0 "$helper_pid" 2>/dev/null; then
@@ -132,7 +132,7 @@ record "latency-2s: all 10 responses 200 under 2s node latency" 0 "$fails"
 
 # 2s-injection assertion, measured at the injection layer itself: one direct
 # request to $MNR_NODE_A_URL must take >=1.9 s. Measuring the injection
-# through the gateway can never pass (finding #3270): get_info is SWR with
+# through the gateway can never pass: get_info is SWR with
 # timeout_ms 1500 and rankNodes sorts ema_latency_ms ascending, so a 2s-slow
 # node-a is ranked last and never reaches the client.
 if [ -n "${MNR_LATENCY_SKIP_INJECTION:-}" ]; then

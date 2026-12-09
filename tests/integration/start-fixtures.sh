@@ -3,7 +3,7 @@
 # tunnel) for the nightly fallback when stagenet has not synced.
 # Idempotent: leaves already-running fixture processes alone.
 #
-# Port choice (fact #2637 C1): 18081-18083 are published by
+# Port choice: 18081-18083 are published by
 # tests/docker/docker-compose.stagenet.yml (monerod RPC) and 18091-18093 by
 # its socat tunnel stand-ins, both of which are already up when this fallback
 # runs — so binding 18081-18083 here collided with compose and the fixture
@@ -57,7 +57,7 @@ done
 
 # Readiness probe on the wire the Worker actually dispatches: POST /json_rpc
 # with a JSON-RPC get_info body (index.ts:297,302). The old GET /get_info
-# probe passed against a server that rejected the Worker's POST (fact #2666).
+# probe passed against a server that rejected the Worker's POST.
 # When MNR_FIXTURE_ACCESS=1 the fixture demands the Access service-token pair.
 access_args=()
 if [ "${MNR_FIXTURE_ACCESS:-0}" = "1" ]; then

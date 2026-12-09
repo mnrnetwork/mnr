@@ -1,7 +1,7 @@
 /**
- * Gateway request-path tests — Stage 1 plan §3 / goals #2248 + #2249.
+ * Gateway request-path tests — Stage 1 plan §3.
  *
- * Written against the real module APIs in src/ (fact 2302):
+ * Written against the real module APIs in src/:
  *   createApp({ cache, now }), KV-only auth, sub_<base58> tokens, TenantRecord
  *   under KV_KEYS.tenantToken(hash), rotation with 24 h grace, two-layer rate
  *   limiting (bucket 2×burst_rps → 429/-32005, batched QuotaLimiter flush),
@@ -19,7 +19,7 @@ import { clearAuthCache, isToken, newToken, ROTATION_GRACE_MS, tokenHash } from 
 import { cacheKey, canCacheImmutable, type CacheStore } from '../src/cache';
 import { SNAPSHOT_MAX_AGE_MS } from '../src/do/health/types';
 import { GATEWAY_STATE_ID } from '../src/do/HealthProber';
-import gateway, { buckets, createApp, quota } from '../src/index';
+import gateway, { buckets, createApp, quota, TenantDO } from '../src/index';
 import {
   Class,
   normalizeSwrResult,
@@ -164,6 +164,7 @@ interface NodeCall {
   path: string;
   host: string;
   body: any;
+  rawBody?: Uint8Array;
   headers: Record<string, string>;
 }
 
@@ -184,7 +185,12 @@ function stubNodes(responders: Record<string, Responder> = {}): {
       hrec[k.toLowerCase()] = v;
     });
     let body: any = null;
-    if (init?.body !== undefined && init?.body !== null) {
+    let rawBody: Uint8Array | undefined;
+    if (init?.body instanceof ArrayBuffer) {
+      rawBody = new Uint8Array(init.body);
+    } else if (ArrayBuffer.isView(init?.body)) {
+      rawBody = new Uint8Array(init.body.buffer, init.body.byteOffset, init.body.byteLength);
+    } else if (init?.body !== undefined && init?.body !== null) {
       try {
         body = JSON.parse(String(init.body));
       } catch {
@@ -193,7 +199,7 @@ function stubNodes(responders: Record<string, Responder> = {}): {
     }
     const u = new URL(url);
     const host = u.hostname.split('.')[0];
-    const call: NodeCall = { url, path: u.pathname, host, body, headers: hrec };
+    const call: NodeCall = { url, path: u.pathname, host, body, rawBody, headers: hrec };
     calls.push(call);
     const n = (counts[host] = (counts[host] ?? 0) + 1);
     const r = responders[host]?.(body, call, n);
@@ -526,38 +532,52 @@ describe('rate limiting layer 1: isolate token bucket (429 + -32005)', () => {
 });
 
 describe('rate limiting layer 2: quota flush to TenantDO', () => {
-  it('flushes a consume batch and refuses once the DO reports remaining 0', async () => {
+  it('batches unsharded requests until the 1 s interval, then refuses once the DO reports remaining 0 and recovers after reset_at', async () => {
     const token = mint();
+    let doRemaining = 0;
     const { env, kv, tenantDo } = makeEnv({
       snapshot: snapshot(),
       tenantHandler: (_name, path) => {
-        if (path === '/consume') return jsonRes(200, { remaining: 0, reset_at: clock + 60_000 });
+        if (path === '/consume') return jsonRes(200, { remaining: doRemaining, reset_at: clock + 60_000 });
         return new Response(null, { status: 404 });
       },
     });
     await seedTenant(kv, token, { tenant_id: 't1' });
-    // get_txpool_backlog is PASSTHROUGH (never cached), so both requests
-    // reach the quota layer instead of returning at the cache-hit step.
     stubNodes();
     const app = makeApp();
     const c = makeCtx();
 
+    // First request within <1 s: counted locally only — NO DO call yet (plan §3.2).
     const first = await app.fetch(rpcRequest(token, 'get_txpool_backlog'), env, c.ctx);
     expect(first.status).toBe(200);
+    await c.settle();
+    expect(tenantDo.calls.filter((call) => call.path === '/consume')).toHaveLength(0);
+
+    // Advance clock past the 1 s flush interval → flushes accumulated batch (n=2).
+    clock += QUOTA_FLUSH_INTERVAL_MS;
+    const second = await app.fetch(rpcRequest(token, 'get_txpool_backlog'), env, c.ctx);
+    expect(second.status).toBe(200);
+    await c.settle(); // resolves remaining=0, reset_at = clock + 60_000
 
     const consumes = tenantDo.calls.filter((call) => call.path === '/consume');
     expect(consumes).toHaveLength(1);
     expect(consumes[0].name).toBe('t1');
-    expect(consumes[0].body).toEqual({ n: 1, daily_quota: 10_000 });
+    expect(consumes[0].body).toEqual({ n: 2, daily_quota: 10_000 });
 
-    await c.settle(); // the waitUntil(flush) promise resolves remaining=0
+    // Next request before reset_at is refused locally with 429 / -32005.
+    const blocked = await app.fetch(rpcRequest(token, 'get_txpool_backlog'), env, c.ctx);
+    expect(blocked.status).toBe(429);
+    expect(((await blocked.json()) as any).error.code).toBe(-32005);
 
-    const second = await app.fetch(rpcRequest(token, 'get_txpool_backlog'), env, c.ctx);
-    expect(second.status).toBe(429);
-    expect(((await second.json()) as any).error.code).toBe(-32005);
+    // Once daily reset_at elapses, the isolate clears local exhaustion and resumes.
+    doRemaining = 9999;
+    clock += 60_000;
+    await kv.put(KV_KEYS.healthSnapshot, JSON.stringify(snapshot()));
+    const recovered = await app.fetch(rpcRequest(token, 'get_txpool_backlog'), env, c.ctx);
+    expect(recovered.status).toBe(200);
   });
 
-  it('counts a cached IMMUTABLE hit against the daily quota (plan §3.2 item 3)', async () => {
+  it('counts a cached IMMUTABLE hit against the daily quota without touching DO on every hit (plan §3.2 item 3)', async () => {
     const token = mint();
     const { env, kv, tenantDo } = makeEnv({
       snapshot: snapshot(),
@@ -573,24 +593,30 @@ describe('rate limiting layer 2: quota flush to TenantDO', () => {
     const app = makeApp();
     const c = makeCtx();
 
-    // miss: counted, flushed, and cached below the tip−10 line (tip 100)
+    // miss: counted locally and cached below the tip−10 line (tip 100); no DO call yet
     const first = await app.fetch(rpcRequest(token, 'get_block', [90, true, []]), env, c.ctx);
     expect(first.status).toBe(200);
     await c.settle();
-    expect(
-      tenantDo.calls.filter((call) => call.path === '/consume'),
-    ).toHaveLength(1);
+    expect(tenantDo.calls.filter((call) => call.path === '/consume')).toHaveLength(0);
 
-    // same request again: served from cache, but the quota must still count it
-    const hit = await app.fetch(rpcRequest(token, 'get_block', [90, true, []]), env, c.ctx);
-    expect(hit.status).toBe(200);
-    expect(hit.headers.get('mnr-cache')).toBe('hit');
+    // same request again inside <1 s: served from cache, still zero DO calls
+    const hit1 = await app.fetch(rpcRequest(token, 'get_block', [90, true, []]), env, c.ctx);
+    expect(hit1.status).toBe(200);
+    expect(hit1.headers.get('mnr-cache')).toBe('hit');
+    await c.settle();
+    expect(tenantDo.calls.filter((call) => call.path === '/consume')).toHaveLength(0);
+
+    // after 1 s flush interval: next cache hit flushes all 3 counted requests (1 miss + 2 hits)
+    clock += QUOTA_FLUSH_INTERVAL_MS;
+    const hit2 = await app.fetch(rpcRequest(token, 'get_block', [90, true, []]), env, c.ctx);
+    expect(hit2.status).toBe(200);
+    expect(hit2.headers.get('mnr-cache')).toBe('hit');
     await c.settle();
 
     const consumes = tenantDo.calls.filter((call) => call.path === '/consume');
-    expect(consumes).toHaveLength(2);
-    expect(consumes[1].body).toEqual({ n: 1, daily_quota: 10_000 });
-    expect(nodes.calls).toHaveLength(1); // the hit never went upstream
+    expect(consumes).toHaveLength(1);
+    expect(consumes[0].body).toEqual({ n: 3, daily_quota: 10_000 });
+    expect(nodes.calls).toHaveLength(1); // the hits never went upstream
   });
 
   it('refuses an over-quota tenant with 429/-32005 even on a cache hit', async () => {
@@ -611,12 +637,18 @@ describe('rate limiting layer 2: quota flush to TenantDO', () => {
 
     const first = await app.fetch(rpcRequest(token, 'get_block', [90, true, []]), env, c.ctx);
     expect(first.status).toBe(200);
+    await c.settle();
+
+    // Advance 1 s so the second call flushes the batch and learns remaining = 0
+    clock += QUOTA_FLUSH_INTERVAL_MS;
+    const second = await app.fetch(rpcRequest(token, 'get_block', [90, true, []]), env, c.ctx);
+    expect(second.status).toBe(200);
     await c.settle(); // DO now reports remaining = 0
 
-    const second = await app.fetch(rpcRequest(token, 'get_block', [90, true, []]), env, c.ctx);
-    expect(second.status).toBe(429);
-    expect(second.headers.get('retry-after')).toBeTruthy();
-    expect(((await second.json()) as any).error.code).toBe(-32005);
+    const third = await app.fetch(rpcRequest(token, 'get_block', [90, true, []]), env, c.ctx);
+    expect(third.status).toBe(429);
+    expect(third.headers.get('retry-after')).toBeTruthy();
+    expect(((await third.json()) as any).error.code).toBe(-32005);
     expect(nodes.calls).toHaveLength(1); // no upstream call: the answer was cached
   });
 
@@ -1299,5 +1331,241 @@ describe('scheduled() cron', () => {
   it('is a no-op when the HealthProber binding is absent', async () => {
     const { env } = makeEnv({ snapshot: snapshot() });
     await expect(gateway.scheduled({} as ScheduledEvent, env, {} as ExecutionContext)).resolves.toBeUndefined();
+  });
+});
+
+// =========================================== Stage 1 wire & edge-case fixes ==
+
+describe('Stage 1 wire-contract, binary, cache, and internal provisioning fixes', () => {
+  it('preserves raw epee binary request bodies on /get_blocks.bin (stream) and /get_outs.bin (read)', async () => {
+    const token = mint();
+    const { env, kv } = makeEnv({ snapshot: snapshot() });
+    await seedTenant(kv, token);
+    const epee = new Uint8Array([0x01, 0x11, 0x01, 0x01, 0x01, 0x01, 0x02, 0x01, 0x01, 0xfe, 0x00, 0x42]);
+    const nodes = stubNodes();
+    const app = makeApp();
+
+    const streamRes = await app.fetch(
+      new Request(`https://gw.test/v1/${token}/get_blocks.bin`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/octet-stream' },
+        body: epee,
+      }),
+      env,
+    );
+    expect(streamRes.status).toBe(200);
+    expect(nodes.calls[0].path).toBe('/get_blocks.bin');
+    expect(nodes.calls[0].headers['content-type']).toBe('application/octet-stream');
+    expect(Array.from(nodes.calls[0].rawBody ?? [])).toEqual(Array.from(epee));
+
+    const outsRes = await app.fetch(
+      new Request(`https://gw.test/v1/${token}/get_outs.bin`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/octet-stream' },
+        body: epee,
+      }),
+      env,
+    );
+    expect(outsRes.status).toBe(200);
+    expect(nodes.calls[1].path).toBe('/get_outs.bin');
+    expect(nodes.calls[1].headers['content-type']).toBe('application/octet-stream');
+    expect(Array.from(nodes.calls[1].rawBody ?? [])).toEqual(Array.from(epee));
+  });
+
+  it('handles flat monerod legacy /send_raw_transaction responses and preserves response shape', async () => {
+    const token = mint();
+    const { env, kv } = makeEnv({
+      snapshot: snapshot({ quorum_tip_hash: 'a'.repeat(64) }),
+    });
+    await seedTenant(kv, token);
+    stubNodes({
+      a: () => ({ status: 'OK', double_spend: false, fee_too_low: false }),
+      b: () => ({ status: 'OK', double_spend: false, fee_too_low: false }),
+    });
+    const app = makeApp();
+
+    // Legacy caller gets flat JSON back (no JSON-RPC wrapper).
+    const legacyRes = await app.fetch(
+      new Request(`https://gw.test/v1/${token}/send_raw_transaction`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tx_as_hex: 'deadbeef', do_not_relay: false }),
+      }),
+      env,
+    );
+    expect(legacyRes.status).toBe(200);
+    expect(legacyRes.headers.get('mnr-relayed')).toBe('2/2');
+    expect(legacyRes.headers.get('mnr-verify')).toBe('ok');
+    expect(await legacyRes.json()).toEqual({ status: 'OK', double_spend: false, fee_too_low: false });
+
+    // JSON-RPC caller gets JSON-RPC 2.0 envelope with id preserved.
+    const rpcRes = await app.fetch(
+      new Request(`https://gw.test/v1/${token}/json_rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 77, method: 'send_raw_transaction', params: { tx_as_hex: 'deadbeef' } }),
+      }),
+      env,
+    );
+    expect(rpcRes.status).toBe(200);
+    expect(rpcRes.headers.get('mnr-relayed')).toBe('2/2');
+    expect(await rpcRes.json()).toEqual({
+      jsonrpc: '2.0',
+      id: 77,
+      result: { status: 'OK', double_spend: false, fee_too_low: false },
+    });
+  });
+
+  it('routes legacy /get_height and /getinfo as SWR and normalises flat legacy /get_info', async () => {
+    const token = mint();
+    const { env, kv } = makeEnv({ snapshot: snapshot() });
+    await seedTenant(kv, token);
+    const nodes = stubNodes({
+      a: (_body, call) => {
+        if (call.path === '/get_height') return { height: 100, status: 'OK' };
+        return {
+          height: 100,
+          status: 'OK',
+          incoming_connections_count: 12,
+          outgoing_connections_count: 32,
+          white_peerlist_size: 1000,
+          update_available: false,
+          start_time: 1700000000,
+        };
+      },
+    });
+    const app = makeApp();
+
+    const hRes = await app.fetch(legacyRequest(token, '/get_height'), env);
+    expect(hRes.status).toBe(200);
+    expect(await hRes.json()).toEqual({ height: 100, status: 'OK' });
+
+    const infoRes = await app.fetch(legacyRequest(token, '/getinfo'), env);
+    expect(infoRes.status).toBe(200);
+    const infoBody = (await infoRes.json()) as Record<string, unknown>;
+    expect(infoBody.height).toBe(100);
+    expect(infoBody.incoming_connections_count).toBeUndefined();
+    expect(infoBody.start_time).toBeUndefined();
+    expect(nodes.calls.map((c) => c.path)).toEqual(['/get_height', '/getinfo']);
+  });
+
+  it('SingleFlight lets concurrent callers read independent response bodies without stream locking', async () => {
+    const token = mint();
+    const { env, kv } = makeEnv({ snapshot: snapshot() });
+    await seedTenant(kv, token);
+    let upstreamCalls = 0;
+    vi.stubGlobal('fetch', (async () => {
+      upstreamCalls++;
+      await new Promise((r) => setTimeout(r, 15));
+      return jsonRes(200, { jsonrpc: '2.0', id: 1, result: { height: 100, status: 'OK' } });
+    }) as unknown as typeof fetch);
+
+    const app = makeApp();
+    const [r1, r2] = await Promise.all([
+      app.fetch(rpcRequest(token, 'get_info'), env),
+      app.fetch(rpcRequest(token, 'get_info'), env),
+    ]);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(upstreamCalls).toBe(1);
+    expect(((await r1.json()) as any).result.height).toBe(100);
+    expect(((await r2.json()) as any).result.height).toBe(100);
+  });
+
+  it('preserves mnr-verify ok on cached IMMUTABLE hits when quorum tip hash is present', async () => {
+    const token = mint();
+    const { env, kv } = makeEnv({
+      snapshot: snapshot({ quorum_tip: 100, quorum_tip_hash: 'b'.repeat(64) }),
+    });
+    await seedTenant(kv, token);
+    stubNodes({
+      a: () => ({ jsonrpc: '2.0', id: 1, result: { block_header: { height: 80, hash: 'c'.repeat(64) } } }),
+    });
+    const app = makeApp();
+    const c = makeCtx();
+
+    const first = await app.fetch(rpcRequest(token, 'get_block', [80]), env, c.ctx);
+    expect(first.status).toBe(200);
+    expect(first.headers.get('mnr-verify')).toBe('ok');
+    await c.settle();
+
+    const second = await app.fetch(rpcRequest(token, 'get_block', [80]), env, c.ctx);
+    expect(second.status).toBe(200);
+    expect(second.headers.get('mnr-cache')).toBe('hit');
+    expect(second.headers.get('mnr-verify')).toBe('ok');
+  });
+
+  it('internal /provision and /kv/:key routes require EDGE_SERVICE_TOKEN and enforce tok:<sha256> scope', async () => {
+    const token = mint();
+    const hash = await tokenHash(token);
+    const { env, kv, tenantDo } = makeEnv({
+      snapshot: snapshot(),
+      overrides: { EDGE_SERVICE_TOKEN: 'svc-secret-123' },
+      tenantHandler: (_name, path) =>
+        path === '/provision' ? jsonRes(200, { provisioned: true, valid_until: clock + 86_400_000 }) : undefined,
+    });
+    await kv.put(`tok:${hash}`, JSON.stringify({ tenant_id: 't_new', tier: 'pro', status: 'active', valid_until: clock + 86_400_000, token_hash: hash }));
+    const app = makeApp();
+
+    // Missing/wrong bearer → 401
+    expect((await app.fetch(new Request('https://gw.test/provision', { method: 'POST', body: '{}' }), env)).status).toBe(401);
+    expect((await app.fetch(new Request(`https://gw.test/kv/${encodeURIComponent(`tok:${hash}`)}`, { headers: { authorization: 'Bearer wrong' } }), env)).status).toBe(401);
+
+    // Non-token KV key → 403 even with valid bearer
+    const badKey = await app.fetch(
+      new Request(`https://gw.test/kv/${encodeURIComponent('health:snapshot')}`, {
+        headers: { authorization: 'Bearer svc-secret-123' },
+      }),
+      env,
+    );
+    expect(badKey.status).toBe(403);
+
+    // Valid /provision forwards to TenantDO
+    const prov = await app.fetch(
+      new Request('https://gw.test/provision', {
+        method: 'POST',
+        headers: { authorization: 'Bearer svc-secret-123', 'content-type': 'application/json' },
+        body: JSON.stringify({ tenant_id: 't_new', tier: 'pro', token_hash: hash, valid_until: clock + 86_400_000 }),
+      }),
+      env,
+    );
+    expect(prov.status).toBe(200);
+    expect(tenantDo.calls.some((call) => call.name === 't_new' && call.path === '/provision')).toBe(true);
+
+    // Valid /kv/tok:<sha256> returns the KV record
+    const readBack = await app.fetch(
+      new Request(`https://gw.test/kv/${encodeURIComponent(`tok:${hash}`)}`, {
+        headers: { authorization: 'Bearer svc-secret-123' },
+      }),
+      env,
+    );
+    expect(readBack.status).toBe(200);
+    expect((await readBack.json() as any).token_hash).toBe(hash);
+  });
+
+  it('TenantDO GET /state loads persisted state after DO eviction', async () => {
+    const store = new Map<string, unknown>();
+    const ctx = {
+      storage: {
+        get: async <T>(k: string) => store.get(k) as T | undefined,
+        put: async (k: string, v: unknown) => {
+          store.set(k, v);
+        },
+      },
+    } as unknown as DurableObjectState;
+    const do1 = new TenantDO(ctx, { now });
+    const prov = await do1.fetch(
+      new Request('https://tenant-do/provision', {
+        method: 'POST',
+        body: JSON.stringify({ tenant_id: 't_evict', tier: 'pro', token_hash: 'd'.repeat(64), valid_until: clock + 86_400_000 }),
+      }),
+    );
+    expect(prov.status).toBe(200);
+
+    // Fresh DO instance over the same storage simulates eviction + reload.
+    const do2 = new TenantDO(ctx, { now });
+    const st = await do2.fetch(new Request('https://tenant-do/state', { method: 'GET' }));
+    expect(st.status).toBe(200);
+    expect(((await st.json()) as any).tenant_id).toBe('t_evict');
   });
 });

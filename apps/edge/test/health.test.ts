@@ -1,5 +1,5 @@
 /**
- * Health module tests — Stage 1 plan §3.5 / goal #2249.
+ * Health module tests — Stage 1 plan §3.5.
  *
  * Covers: alarm + cron re-arm behaviour, the 2 s probe timeout, EMA
  * (alpha 0.3), quorum-tip and degraded behaviour, reorg epoch bumps, and

@@ -78,7 +78,7 @@ def skip(name: str, detail: str = "") -> None:
     """Classify an observation that cannot be made in this mode as SKIP.
 
     Skips never enter `results`, so they never count toward passed/total and
-    never flip the exit code — a genuine skip still exits 0 (fact #3119 gap 4).
+    never flip the exit code — a genuine skip still exits 0.
     """
     skipped.append((name, detail))
     print(f"SKIP {name}" + (f" — {detail}" if detail else ""))
@@ -161,7 +161,7 @@ def main() -> int:
     #    The Worker dispatches BOTH /json_rpc and every legacy method as a POST
     #    (index.ts:297,302,378-385), so filtering the log on "json_rpc" in the
     #    kind only ever inspected the JSON-RPC leg and never the legacy one
-    #    (fact #2666). Inspect every outbound POST record instead.
+    #    Inspect every outbound POST record instead.
     if MODE == "fixture":
         forbidden = {"x-forwarded-for", "cf-connecting-ip", "x-real-ip", "authorization", "cookie"}
         records: list[dict] = []

@@ -137,8 +137,10 @@ export const TABLE: readonly Policy[] = [
   // ── SWR (consensus state; staleness <=6 s normal / <=15 s error) ──
   swr('get_info'),
   swr('/get_info', 'legacy'),
+  swr('/getinfo', 'legacy'),
+  swr('/get_height', 'legacy'),
   swr('/getheight', 'legacy'),
-  swr('get_height', 'legacy'),
+  swr('get_height'),
   swr('get_block_count'),
   swr('getblockcount'),
   swr('get_last_block_header'),

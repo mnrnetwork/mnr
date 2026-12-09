@@ -3,7 +3,7 @@
 TypeScript implementation of the billing box from
 `docs/stage1-gateway-development-plan.md` §5. Stage 1 ships this as a
 standalone service that never runs on the gateway request path; the edge
-Worker (intent #2248) and the health layer (#2249) consume what it writes.
+Worker and the health layer consume what it writes.
 
 ## Run & test
 

@@ -1,5 +1,5 @@
 /**
- * Probe node-contract tests — Stage 1 plan §3.5 / goal #2249.
+ * Probe node-contract tests — Stage 1 plan §3.5.
  *
  * The HealthProber must reach monerod through the SAME Access-protected tunnel
  * contract the request path uses (dispatch.ts `nodeHeaders` + `/json_rpc`), or

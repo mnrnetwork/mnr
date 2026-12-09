@@ -90,7 +90,7 @@ wait_unreachable() { # url [timeout_s]
   return 1
 }
 
-# ── Additive hermetic backend (goal #2252 §8; fact #3450 plan) ──────────────
+# ── Additive hermetic backend (plan §8) ────────────────────────────────────
 # MNR_CHAOS_BACKEND=docker (default) keeps the nightly CI path byte-identical:
 # every guard and perturbation still goes through the compose project. The
 # `hermetic` backend perturbs repo-only stand-ins instead — fixture-node.mjs

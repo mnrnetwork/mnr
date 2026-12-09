@@ -1,7 +1,7 @@
 /**
  * fixture-vectors.replay.test.ts — recorded-vector replay tests closing the
- * last two PARTIAL fixture areas of goal #2252 / Stage 1 plan §8: "token
- * parse/hash" and "bucket math" (fact #3320 rows 2-3 — fixtures.replay.test.ts
+ * Recorded-vector fixtures for Stage 1 plan §8: "token
+ * parse/hash" and "bucket math" (fixtures.replay.test.ts
  * exercised both only against inline-generated data).
  *
  * Unlike the monerod HTTP captures, the vectors here are derived OFFLINE in

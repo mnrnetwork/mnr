@@ -1,8 +1,7 @@
 import type { ProvisionInput, ProvisionResult, Tier } from "./types.ts";
 
 /**
- * The edge provisioning interface (plan §5 + goal #2248/#2249 integration
- * point). The billing service NEVER runs on the request path: after an
+ * The edge provisioning interface (plan §5). The billing service NEVER runs on the request path: after an
  * invoice activates (10 confirmations) it calls provision(), which for a
  * paid tenant must:
  *
@@ -115,7 +114,7 @@ export class CloudflareProvisioner implements TenantProvisioner {
       valid_until: input.validUntil * 1000,
       token_hash: input.tokenHash,
     });
-    // 1. KV first (goal #2251 ordering).
+    // 1. KV first (plan §5 ordering).
     await this.kv.put(kvKey, record);
     // 2. TenantDO.provision (snake_case wire body, ms units).
     await this.tenantDo.provision({

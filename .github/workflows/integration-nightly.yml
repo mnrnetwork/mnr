@@ -47,7 +47,7 @@ env:
   # Run-dir paths are ABSOLUTE: start-worker.sh / kv-put.sh / start-fixtures.sh
   # `cd "$MNR_ROOT/apps/edge"` before writing the log, pidfile and wrangler
   # state, so a relative value here used to resolve inside apps/edge and the
-  # collect-logs step then found no worker.log (fact #2637 / #3213 R5).
+  # collect-logs step then found no worker.log.
   MNR_RUN_DIR: ${{ github.workspace }}/tests/.run
   MNR_GATEWAY: http://127.0.0.1:8787
   MNR_PERSIST: ${{ github.workspace }}/tests/.run/wrangler-state
@@ -179,7 +179,7 @@ jobs:
           # fixtures itself with urllib (GET /get_info + POST /json_rpc), so
           # those probes are recorded by the fixtures with UA Python-urllib
           # and fail smoke.py's 'header-allowlist-observed' UA check even
-          # though the Worker leaks nothing (finding #3638, leaked=[]).
+          # though the Worker leaks nothing (leaked=[]).
           # Truncating immediately before smoke.py — after seeding and after
           # the Worker boot probes — leaves the window containing only
           # Worker-forwarded traffic; the assertion itself is unchanged.
