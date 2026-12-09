@@ -83,7 +83,7 @@ export async function broadcastRawTransaction(
   );
 
   const okNodes: NodeHealth[] = [];
-  let firstResult: MoneroSendResult | undefined;
+  let acceptedResult: MoneroSendResult | undefined;
   let firstError: Response | undefined;
   for (let i = 0; i < targets.length; i++) {
     const r = results[i];
@@ -113,22 +113,21 @@ export async function broadcastRawTransaction(
           : undefined;
     if (res.ok && rpcResult?.status === 'OK') {
       okNodes.push(targets[i]);
-      firstResult ??= rpcResult;
+      acceptedResult ??= rpcResult;
     } else {
-      firstResult ??= rpcResult;
       firstError ??= res;
     }
   }
 
-  if (okNodes.length > 0 && firstResult) {
+  if (okNodes.length > 0 && acceptedResult) {
     // success: ≥1 node accepted; preserve legacy flat body for legacy callers
     // and JSON-RPC 2.0 envelope for /json_rpc callers.
     const payload = opts.legacy
-      ? firstResult
+      ? acceptedResult
       : {
           jsonrpc: '2.0',
-          ...(opts.rpcId !== undefined ? { id: opts.rpcId } : {}),
-          result: firstResult,
+          id: opts.rpcId ?? null,
+          result: acceptedResult,
         };
     const res = jsonResponse(200, payload, {
       'mnr-relayed': `${okNodes.length}/${targets.length}`,
@@ -137,16 +136,37 @@ export async function broadcastRawTransaction(
     });
     return { response: res, relayed: okNodes.length, total: targets.length };
   }
-  // all rejected → first node's error verbatim
+  // all rejected → first node's error verbatim (wrapped in JSON-RPC envelope
+  // when the client called /json_rpc and the upstream returned flat legacy JSON).
   const base =
     firstError ??
     jsonResponse(502, {
       jsonrpc: '2.0',
+      id: opts.rpcId ?? null,
       error: { code: -32603, message: 'upstream error' },
     });
   const headersOut = new Headers(base.headers);
   headersOut.set('mnr-relayed', `0/${targets.length}`);
   headersOut.set('mnr-verify', broadcastVerifyState(snapshot, []));
+  if (!opts.legacy) {
+    try {
+      const parsed = (await base.clone().json()) as Record<string, unknown> | null;
+      if (parsed && typeof parsed === 'object' && !('jsonrpc' in parsed)) {
+        const wrapped =
+          'error' in parsed
+            ? { jsonrpc: '2.0', id: opts.rpcId ?? null, error: parsed.error }
+            : { jsonrpc: '2.0', id: opts.rpcId ?? null, result: parsed };
+        headersOut.set('content-type', 'application/json');
+        return {
+          response: new Response(JSON.stringify(wrapped), { status: base.status, headers: headersOut }),
+          relayed: 0,
+          total: targets.length,
+        };
+      }
+    } catch {
+      /* non-JSON body: forward verbatim */
+    }
+  }
   return {
     response: new Response(base.body, { status: base.status, headers: headersOut }),
     relayed: 0,

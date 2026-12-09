@@ -191,7 +191,7 @@ async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promi
         ? `method not found: ${policy.method}. ${policy.hint ?? ''}`.trim()
         : `method not allowed: ${policy.method}`;
     const body = jsonRpcError(-32601, msg, { hint: policy.hint ?? 'daemon RPC only' });
-    if (policy.transport === 'json-rpc') {
+    if (methodInfo.transport === 'json-rpc') {
       return jsonResponse(200, body, { 'mnr-verify': 'none' });
     }
     return jsonResponse(403, body, { 'mnr-verify': 'none' });
@@ -223,34 +223,50 @@ async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promi
   const snap = await getSnapshot(c.env, now);
   const snapshot: HealthSnapshot | null = snap.snapshot;
 
-  // 7. Cache-hit path (plan §3.2): local accounting only, no DO touch.
-  if (
+  // Compute request digest once (JSON-RPC hashes method+params without id so
+  // incrementing client ids still hit cache and coalesce in SingleFlight).
+  const isCacheableClass =
     policy.class === Class.Swr ||
     policy.class === Class.Immutable ||
-    policy.class === Class.ImmutableConditional
-  ) {
-    const ck = await cacheKeyFor(policy, methodInfo, snapshot);
-    if (ck) {
-      const hit = await cache.match(ck);
-      if (hit) {
-        // workerd serves caches.default hits with IMMUTABLE headers, so
-        // clone()+set() throws ("Can't modify immutable headers"). Copy the
-        // headers into a fresh mutable set on a new Response; the stored copy
-        // stays untouched in the cache for the next hit.
-        const headers = new Headers(hit.headers);
-        headers.set('mnr-cache', 'hit');
-        if (!headers.has('mnr-verify')) headers.set('mnr-verify', 'none');
-        if (policy.class === Class.Swr) {
-          // The stored copy carries max-age=1 (its own freshness); the client
-          // still learns the published staleness bound (plan §3.3 SWR row).
-          for (const [name, value] of Object.entries(swrHeaders())) headers.set(name, value);
-        }
-        return new Response(hit.body, {
+    policy.class === Class.ImmutableConditional;
+  const reqRpcId =
+    methodInfo.transport === 'json-rpc' && methodInfo.body && typeof methodInfo.body === 'object'
+      ? (methodInfo.body as RpcBody).id
+      : undefined;
+  const keyHash =
+    isCacheableClass || policy.class === Class.Passthrough ? await hashOf(methodInfo) : null;
+
+  // 7. Cache-hit path (plan §3.2): local accounting only, no DO touch.
+  if (isCacheableClass && keyHash) {
+    const ck = cacheKey(snapshot?.epoch ?? 0, policy.method, keyHash);
+    const hit = await cache.match(ck);
+    if (hit) {
+      // workerd serves caches.default hits with IMMUTABLE headers, so
+      // clone()+set() throws ("Can't modify immutable headers"). Copy the
+      // headers into a fresh mutable set on a new Response; the stored copy
+      // stays untouched in the cache for the next hit.
+      const headers = new Headers(hit.headers);
+      headers.set('mnr-cache', 'hit');
+      if (!headers.has('mnr-verify')) headers.set('mnr-verify', 'none');
+      if (policy.class === Class.Swr) {
+        // The stored copy carries max-age=1 (its own freshness); the client
+        // still learns the published staleness bound (plan §3.3 SWR row).
+        for (const [name, value] of Object.entries(swrHeaders())) headers.set(name, value);
+      }
+      if (methodInfo.transport === 'json-rpc' && reqRpcId !== undefined) {
+        const hitBytes = await hit.arrayBuffer();
+        const rewritten = rewriteRpcIdBytes(hitBytes, reqRpcId);
+        return new Response(rewritten, {
           status: hit.status,
           statusText: hit.statusText,
           headers,
         });
       }
+      return new Response(hit.body, {
+        status: hit.status,
+        statusText: hit.statusText,
+        headers,
+      });
     }
   }
 
@@ -263,17 +279,13 @@ async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promi
     const legacy = methodInfo.transport === 'legacy';
     const wirePath = legacy ? methodInfo.wirePath : BROADCAST_WIRE_PATH;
     const body = legacy ? methodInfo.body : unwrapRpcParams(methodInfo.body);
-    const rpcId =
-      !legacy && methodInfo.body && typeof methodInfo.body === 'object'
-        ? (methodInfo.body as RpcBody).id
-        : undefined;
     const out = await broadcastRawTransaction(
       c.env,
       snapshot,
       body,
-      fallbackNodes(c.env),
+      fallbackNodes(c.env, false),
       wirePath,
-      { legacy, rpcId },
+      { legacy, rpcId: reqRpcId },
     );
     recordMetrics(c.env, { method: policy.method, tenant_handle: handleOf(auth), outcome: 'relay' });
     return out.response;
@@ -282,7 +294,7 @@ async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promi
   if (policy.class === Class.PassthroughStream) {
     const allowPruned = wantsPruned(url);
     const ranked = rankNodes(snapshot, allowPruned);
-    const nodes = ranked.length > 0 ? ranked : fallbackNodes(c.env);
+    const nodes = ranked.length > 0 ? ranked : fallbackNodes(c.env, allowPruned);
     const res = await dispatchStream(c, nodes, methodInfo, url);
     recordMetrics(c.env, { method: policy.method, tenant_handle: handleOf(auth), outcome: 'miss' });
     return res;
@@ -297,9 +309,9 @@ async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promi
       : rankedAll;
   const use = ranked.length > 0 ? ranked : rankedAll;
 
-  const keyHash = await hashOf(methodInfo);
+  const resolvedHash = keyHash ?? (await hashOf(methodInfo));
   const outcome = await flight.run(
-    `dispatch:${policy.method}:${keyHash}`,
+    `dispatch:${policy.method}:${resolvedHash}`,
     () => dispatchOnce(c, policy, methodInfo, use, snap.source, snapshot),
   );
   recordMetrics(c.env, {
@@ -309,27 +321,32 @@ async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promi
   });
 
   // Build an independent Response per waiter from the buffered bytes so
-  // concurrent SingleFlight callers never share a single-use ReadableStream.
-  const makeClientResponse = () =>
-    new Response(outcome.bodyBytes, {
+  // concurrent SingleFlight callers never share a single-use ReadableStream
+  // and each JSON-RPC caller receives its own request id.
+  const makeClientResponse = (rewriteId: boolean) => {
+    const body =
+      rewriteId && methodInfo.transport === 'json-rpc' && reqRpcId !== undefined
+        ? rewriteRpcIdBytes(outcome.bodyBytes, reqRpcId)
+        : outcome.bodyBytes;
+    return new Response(body, {
       status: outcome.status,
       statusText: outcome.statusText,
       headers: new Headers(outcome.headers),
     });
+  };
 
   // cache writes (plan §3.3): IMMUTABLE below the tip−10 safety line — for a
   // range request that means the WHOLE range must sit at or below the line,
   // otherwise the answer above the line would be frozen too (the range is then
-  // passed through on every call). SWR always (1/5/15 headers, stored copy
-  // max-age=1). Both best-effort via waitUntil.
-  if (outcome.ok && snapshot) {
+  // passed through on every call). Never cache HTTP-200 JSON-RPC error bodies.
+  if (outcome.ok && !outcome.hasRpcError && snapshot) {
     if (
       policy.class === Class.Immutable ||
       policy.class === Class.ImmutableConditional
     ) {
       if (canCacheImmutableResponse(policy, methodInfo, snapshot)) {
-        const ck = cacheKey(snapshot.epoch ?? 0, policy.method, keyHash);
-        const toCache = makeClientResponse();
+        const ck = cacheKey(snapshot.epoch ?? 0, policy.method, resolvedHash);
+        const toCache = makeClientResponse(false);
         toCache.headers.set('cache-control', hitCacheControl());
         waitUntilFor(
           c,
@@ -337,15 +354,15 @@ async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promi
         );
       }
     } else if (policy.class === Class.Swr) {
-      const ck = cacheKey(snapshot.epoch ?? 0, policy.method, keyHash);
-      const toCache = makeClientResponse();
+      const ck = cacheKey(snapshot.epoch ?? 0, policy.method, resolvedHash);
+      const toCache = makeClientResponse(false);
       // The stored entry must expire after 1 s so the next request
       // revalidates; the client keeps the published 1/5/15 triplet.
       toCache.headers.set('cache-control', hitCacheControl());
       waitUntilFor(c, cache.put(ck, toCache, { ttlSeconds: 1 }).catch(() => undefined));
     }
   }
-  return makeClientResponse();
+  return makeClientResponse(true);
 }
 
 /** JSON-RPC methods whose params are a {start_height,end_height} range. */
@@ -402,6 +419,7 @@ interface DispatchResult {
   statusText: string;
   headers: [string, string][];
   ok: boolean;
+  hasRpcError: boolean;
 }
 
 /** One upstream attempt with retry-once already inside dispatchRead. */
@@ -424,6 +442,7 @@ async function dispatchOnce(
       statusText: response.statusText,
       headers: [...response.headers.entries()],
       ok: false,
+      hasRpcError: true,
     };
   }
   const path = methodInfo.transport === 'json-rpc' ? '/json_rpc' : methodInfo.wirePath;
@@ -449,24 +468,31 @@ async function dispatchOnce(
     validate,
   );
   let out = res.response;
-  // normalise node-specific fields on SWR results (plan §3.3), handling both
-  // JSON-RPC envelopes ({result: {...}}) and flat legacy /get_info payloads.
-  if (policy.class === Class.Swr && res.response.ok) {
+  let hasRpcError = false;
+  if (res.response.ok && !methodInfo.isBinary) {
     try {
       const parsed = (await res.response.clone().json()) as RpcBody & {
         result?: Record<string, unknown>;
+        error?: unknown;
       };
-      if (parsed && typeof parsed === 'object' && parsed.result && typeof parsed.result === 'object') {
-        const norm = normalizeSwrResult(parsed.result);
-        out = jsonResponse(res.response.status, { ...parsed, result: norm });
-      } else if (
-        methodInfo.transport === 'legacy' &&
-        parsed &&
-        typeof parsed === 'object' &&
-        !Array.isArray(parsed)
-      ) {
-        const norm = normalizeSwrResult(parsed as Record<string, unknown>);
-        out = jsonResponse(res.response.status, norm);
+      if (parsed && typeof parsed === 'object' && parsed.error !== undefined && parsed.error !== null) {
+        hasRpcError = true;
+      }
+      // normalise node-specific fields on SWR results (plan §3.3), handling both
+      // JSON-RPC envelopes ({result: {...}}) and flat legacy /get_info payloads.
+      if (policy.class === Class.Swr && !hasRpcError) {
+        if (parsed && typeof parsed === 'object' && parsed.result && typeof parsed.result === 'object') {
+          const norm = normalizeSwrResult(parsed.result);
+          out = jsonResponse(res.response.status, { ...parsed, result: norm });
+        } else if (
+          methodInfo.transport === 'legacy' &&
+          parsed &&
+          typeof parsed === 'object' &&
+          !Array.isArray(parsed)
+        ) {
+          const norm = normalizeSwrResult(parsed as Record<string, unknown>);
+          out = jsonResponse(res.response.status, norm);
+        }
       }
     } catch {
       /* not JSON → pass through */
@@ -490,6 +516,7 @@ async function dispatchOnce(
     statusText: out.statusText,
     headers: [...fh.entries()],
     ok: out.ok,
+    hasRpcError,
   };
 }
 
@@ -701,11 +728,6 @@ async function dispatchStream(c: CtxLike, nodes: NodeHealth[], methodInfo: Metho
   return jsonResponse(502, { jsonrpc: '2.0', error: { code: -32603, message: 'upstream error' } });
 }
 
-async function cacheKeyFor(policy: Policy, methodInfo: MethodInfo, snapshot: HealthSnapshot | null): Promise<string | null> {
-  const epoch = snapshot?.epoch ?? 0;
-  return cacheKey(epoch, policy.method, await hashOf(methodInfo));
-}
-
 /**
  * Legacy path every node serves for a raw-tx write; the fan-out target for
  * send_raw_transaction (monerod also registers relay_tx as a JSON-RPC method,
@@ -739,14 +761,45 @@ function requestedHeight(methodInfo: MethodInfo): number | null {
   return null;
 }
 
-/** Cryptographic SHA-256 hex digest for cache and single-flight keys. */
+/**
+ * Rewrite the top-level JSON-RPC `id` in a cached/coalesced response body to
+ * match the current caller's request id. Returns the original bytes untouched
+ * when the body is not a JSON-RPC object or already has the same id.
+ */
+function rewriteRpcIdBytes(bytes: ArrayBuffer, reqId: unknown): ArrayBuffer | string {
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown> | null;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && 'jsonrpc' in parsed) {
+      if (parsed.id === reqId) return bytes;
+      return JSON.stringify({ ...parsed, id: reqId });
+    }
+  } catch {
+    /* non-JSON body: pass through untouched */
+  }
+  return bytes;
+}
+
+/**
+ * Cryptographic SHA-256 hex digest for cache and single-flight keys.
+ * For JSON-RPC requests, hashes only `{ method, params }` (excluding `id`) so
+ * clients with incrementing request ids still hit cache and coalesce.
+ */
 async function hashOf(methodInfo: MethodInfo): Promise<string> {
   const enc = new TextEncoder();
   const prefix = enc.encode(`${methodInfo.name}\0`);
-  const payload =
-    methodInfo.isBinary && methodInfo.rawBody
-      ? new Uint8Array(methodInfo.rawBody)
-      : enc.encode(JSON.stringify(methodInfo.body ?? null));
+  let payload: Uint8Array;
+  if (methodInfo.isBinary && methodInfo.rawBody) {
+    payload = new Uint8Array(methodInfo.rawBody);
+  } else if (
+    methodInfo.transport === 'json-rpc' &&
+    methodInfo.body &&
+    typeof methodInfo.body === 'object'
+  ) {
+    const rpc = methodInfo.body as RpcBody;
+    payload = enc.encode(JSON.stringify({ method: rpc.method, params: rpc.params ?? null }));
+  } else {
+    payload = enc.encode(JSON.stringify(methodInfo.body ?? null));
+  }
   const combined = new Uint8Array(prefix.byteLength + payload.byteLength);
   combined.set(prefix, 0);
   combined.set(payload, prefix.byteLength);
@@ -757,6 +810,7 @@ async function hashOf(methodInfo: MethodInfo): Promise<string> {
 }
 
 const KV_TOKEN_KEY_RE = /^tok:[0-9a-f]{64}$/;
+const VALID_TIERS = new Set(['free', 'pro', 'business', 'sovereign']);
 
 /** Constant-time Bearer check against EDGE_SERVICE_TOKEN for internal routes. */
 async function verifyServiceBearer(env: Env, authorization: string | null): Promise<Response | null> {
@@ -799,7 +853,9 @@ async function handleInternalProvision(c: CtxLike): Promise<Response> {
     typeof body?.token_hash !== 'string' ||
     !/^[0-9a-f]{64}$/.test(body.token_hash) ||
     typeof body?.tier !== 'string' ||
-    typeof body?.valid_until !== 'number'
+    !VALID_TIERS.has(body.tier) ||
+    typeof body?.valid_until !== 'number' ||
+    !Number.isFinite(body.valid_until)
   ) {
     return jsonResponse(400, { error: 'invalid provision payload' });
   }
@@ -852,7 +908,7 @@ async function rotate(env: Env, auth: AuthResult, now: number): Promise<Response
   const record = JSON.parse(raw) as Record<string, unknown>;
   const token = newToken();
   const newHash = await tokenHash(token);
-  const newRecord = { ...record };
+  const newRecord: Record<string, unknown> = { ...record, token_hash: newHash };
   delete newRecord.grace_until;
   // billing-side sequence (plan §5): KV first, then DO. Rotation mirrors it.
   await env.MNR_KV.put(KV_KEYS.tenantToken(newHash), JSON.stringify(newRecord));

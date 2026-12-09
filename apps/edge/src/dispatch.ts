@@ -86,18 +86,25 @@ async function readDoSnapshot(env: Env): Promise<HealthSnapshot | null> {
 }
 
 /** Round-robin node list; used by the broadcast/stream paths when ranking is empty. */
-export function fallbackNodes(env: Env): NodeHealth[] {
+export function fallbackNodes(env: Env, allowPruned = false): NodeHealth[] {
   const urls = (env.NODE_URLS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
-  return urls.map((url, i) => ({
-    id: `fallback-${i}`,
-    url,
-    healthy: true,
-    pruned: false,
-    height: 0,
-    top_block_hash: '',
-    on_quorum_tip: true,
-    ema_latency_ms: 100,
-  }));
+  const prunedIds = new Set(
+    (env.NODE_PRUNED_IDS ?? 'c').split(',').map((s) => s.trim()).filter(Boolean),
+  );
+  const nodes = urls.map((url, i) => {
+    const slotId = i < 26 ? String.fromCharCode(97 + i) : `fallback-${i}`;
+    return {
+      id: `fallback-${i}`,
+      url,
+      healthy: true,
+      pruned: prunedIds.has(slotId),
+      height: 0,
+      top_block_hash: '',
+      on_quorum_tip: true,
+      ema_latency_ms: 100,
+    };
+  });
+  return allowPruned ? nodes : nodes.filter((n) => !n.pruned);
 }
 
 /**

@@ -1568,4 +1568,166 @@ describe('Stage 1 wire-contract, binary, cache, and internal provisioning fixes'
     expect(st.status).toBe(200);
     expect(((await st.json()) as any).tenant_id).toBe('t_evict');
   });
+
+  it('H1/M4: mixed broadcast returns the accepting node body (not rank-1 rejection), and wraps all-reject legacy errors for JSON-RPC callers', async () => {
+    const token = mint();
+    const { env, kv } = makeEnv({ snapshot: snapshot() });
+    await seedTenant(kv, token);
+
+    // Mixed: rank-1 (a) rejects, rank-2 (b) accepts → must return b's OK body, NOT a's Failed body.
+    stubNodes({
+      a: () => ({ status: 'Failed', reason: 'not relayed' }),
+      b: () => ({ status: 'OK', double_spend: false }),
+    });
+    const app = makeApp();
+    const mixedRes = await app.fetch(
+      new Request(`https://gw.test/v1/${token}/send_raw_transaction`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tx_as_hex: 'deadbeef' }),
+      }),
+      env,
+    );
+    expect(mixedRes.status).toBe(200);
+    expect(mixedRes.headers.get('mnr-relayed')).toBe('1/2');
+    expect(mixedRes.headers.get('mnr-upstream')).toBe('b');
+    expect(await mixedRes.json()).toEqual({ status: 'OK', double_spend: false });
+
+    // All-reject from flat legacy monerod for a JSON-RPC caller → wrapped in JSON-RPC envelope.
+    stubNodes({
+      a: () => ({ status: 'Failed', double_spend: true }),
+      b: () => ({ status: 'Failed', double_spend: true }),
+    });
+    const allReject = await app.fetch(
+      new Request(`https://gw.test/v1/${token}/json_rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 42, method: 'send_raw_transaction', params: { tx_as_hex: 'bad' } }),
+      }),
+      env,
+    );
+    expect(allReject.status).toBe(200);
+    expect(allReject.headers.get('mnr-relayed')).toBe('0/2');
+    expect(await allReject.json()).toEqual({
+      jsonrpc: '2.0',
+      id: 42,
+      result: { status: 'Failed', double_spend: true },
+    });
+  });
+
+  it('M1: stale-snapshot fallbackNodes excludes pruned node-c on broadcast/stream unless prune=true', async () => {
+    const token = mint();
+    const { env, kv } = makeEnv({ snapshot: null }); // no snapshot → fallbackNodes
+    await seedTenant(kv, token);
+    const bcast = stubNodes({
+      a: () => ({ status: 'OK' }),
+      b: () => ({ status: 'OK' }),
+      c: () => ({ status: 'OK' }),
+    });
+    const app = makeApp();
+    const res = await app.fetch(
+      new Request(`https://gw.test/v1/${token}/send_raw_transaction`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tx_as_hex: 'aa' }),
+      }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get('mnr-relayed')).toBe('2/2');
+    expect(bcast.calls.map((c) => c.host)).toEqual(['a', 'b']);
+  });
+
+  it('M2: unknown legacy path returns HTTP 403 (not 200)', async () => {
+    const token = mint();
+    const { env, kv } = makeEnv({ snapshot: snapshot() });
+    await seedTenant(kv, token);
+    const res = await makeApp().fetch(legacyRequest(token, '/unknown_typo'), env);
+    expect(res.status).toBe(403);
+    expect(((await res.json()) as any).error.code).toBe(-32601);
+  });
+
+  it('M3: JSON-RPC incrementing ids hit cache and rewrite each caller id accurately', async () => {
+    const token = mint();
+    const { env, kv } = makeEnv({ snapshot: snapshot({ quorum_tip: 100 }) });
+    await seedTenant(kv, token);
+    const nodes = stubNodes({
+      a: (body) => ({ jsonrpc: '2.0', id: body.id, result: { block: 'cafe', height: 80 } }),
+    });
+    const app = makeApp();
+    const c = makeCtx();
+
+    const r1 = await app.fetch(
+      new Request(`https://gw.test/v1/${token}/json_rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 101, method: 'get_block', params: [80] }),
+      }),
+      env,
+      c.ctx,
+    );
+    expect(r1.status).toBe(200);
+    expect(((await r1.json()) as any).id).toBe(101);
+    await c.settle();
+
+    const r2 = await app.fetch(
+      new Request(`https://gw.test/v1/${token}/json_rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 202, method: 'get_block', params: [80] }),
+      }),
+      env,
+      c.ctx,
+    );
+    expect(r2.status).toBe(200);
+    expect(r2.headers.get('mnr-cache')).toBe('hit');
+    expect(((await r2.json()) as any).id).toBe(202);
+    expect(nodes.calls).toHaveLength(1);
+  });
+
+  it('M7: HTTP 200 JSON-RPC error responses are never cached as IMMUTABLE', async () => {
+    const token = mint();
+    const { env, kv } = makeEnv({ snapshot: snapshot({ quorum_tip: 100 }) });
+    await seedTenant(kv, token);
+    const nodes = stubNodes({
+      a: (_body, _call, n) =>
+        n === 1
+          ? { jsonrpc: '2.0', id: 1, error: { code: -5, message: 'transient error' } }
+          : { jsonrpc: '2.0', id: 1, result: { block: 'cafe', height: 80 } },
+    });
+    const app = makeApp();
+    const c = makeCtx();
+
+    const first = await app.fetch(rpcRequest(token, 'get_block', [80]), env, c.ctx);
+    expect(first.status).toBe(200);
+    expect(((await first.json()) as any).error.code).toBe(-5);
+    await c.settle();
+
+    const second = await app.fetch(rpcRequest(token, 'get_block', [80]), env, c.ctx);
+    expect(second.status).toBe(200);
+    expect(second.headers.get('mnr-cache')).toBeNull();
+    expect(((await second.json()) as any).result.block).toBe('cafe');
+    expect(nodes.calls).toHaveLength(2);
+  });
+
+  it('Low: corrupt KV auth record returns 401 (not 500) and rotate updates token_hash', async () => {
+    const token = mint();
+    const hash = await tokenHash(token);
+    const { env, kv } = makeEnv({ snapshot: snapshot() });
+    await kv.put(`tok:${hash}`, '{not-valid-json');
+    const bad = await makeApp().fetch(rpcRequest(token, 'get_info'), env);
+    expect(bad.status).toBe(401);
+
+    // Valid rotation writes new token_hash into new KV record
+    await seedTenant(kv, token);
+    const rot = await makeApp().fetch(
+      new Request(`https://gw.test/v1/${token}/_gateway/rotate`, { method: 'POST' }),
+      env,
+    );
+    expect(rot.status).toBe(200);
+    const { token: rotatedToken } = (await rot.json()) as { token: string };
+    const newHash = await tokenHash(rotatedToken);
+    const stored = JSON.parse((await kv.get(`tok:${newHash}`))!) as Record<string, unknown>;
+    expect(stored.token_hash).toBe(newHash);
+  });
 });

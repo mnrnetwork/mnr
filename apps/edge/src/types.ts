@@ -110,6 +110,8 @@ export interface Env {
   EDGE_SERVICE_TOKEN?: string;
   /** Fallback node URLs (comma separated) for the stale-snapshot path. */
   NODE_URLS?: string;
+  /** Comma-separated pruned node ids (default: "c"). */
+  NODE_PRUNED_IDS?: string;
   /** Tier table override (wrangler vars / JSON). */
   TIERS?: string;
   /** Analytics Engine dataset for aggregate metrics (plan §3.6). */

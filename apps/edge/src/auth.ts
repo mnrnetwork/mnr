@@ -109,9 +109,13 @@ async function kvLookup(env: Env, hash: string, now: number): Promise<CacheEntry
     authCache.delete(hash);
     return undefined;
   }
-  const parsed = JSON.parse(raw) as TenantRecord & {
-    grace_until?: number;
-  };
+  let parsed: TenantRecord & { grace_until?: number };
+  try {
+    parsed = JSON.parse(raw) as TenantRecord & { grace_until?: number };
+  } catch {
+    authCache.delete(hash);
+    return undefined;
+  }
   const entry: CacheEntry = {
     record: parsed,
     cached_at: now,
