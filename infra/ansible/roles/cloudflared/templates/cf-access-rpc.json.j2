@@ -1,0 +1,24 @@
+{
+  "//": "{{ ansible_managed }} — Cloudflare Access self-hosted application for the RPC hostname of this node (same tunnel hostname; it MUST equal the host of NODE_A/B/C_URL in apps/edge/wrangler.toml verbatim). It fronts the second cloudflared ingress rule (monerod restricted RPC on loopback :{{ monero_rpc_port }}), so the RPC ingress is not publicly reachable: every client — the gateway Worker's dispatch AND the HealthProber probe round — must send the CF-Access-Client-Id / CF-Access-Client-Secret headers on every RPC request or the request is rejected before reaching the node. Applied once per node via the Zero Trust dashboard or API, mirroring templates/cf-access-self-hosted.json.j2; if the dashboard enforces one application per hostname, extend that application with this policy instead of creating a duplicate.",
+  "name": "mnr-node-rpc-{{ inventory_hostname }}",
+  "domain": "{{ cf_tunnel_hostname }}",
+  "aud": "{{ cf_access_aud_tag }}",
+  "type": "svc",
+  "cors_headers": [],
+  "policies": [
+    {
+      "id": "allow-gateway-service-token-rpc",
+      "name": "gateway Worker + HealthProber service token only (RPC)",
+      "decision": "allow",
+      "include": [
+        { "aud": "{{ cf_access_aud_tag }}" }
+      ],
+      "authenticate": [
+        { "id": "svc-token", "args": [] }
+      ]
+    }
+  ],
+  "app_logo": null,
+  "allowed_idps": [],
+  "auto_redirect_to_identity": false
+}

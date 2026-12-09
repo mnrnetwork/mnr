@@ -1,0 +1,142 @@
+# monerod: pinned version, GPG-verified hashes, restricted loopback RPC.
+# plan §4 flags: --restricted-rpc --rpc-bind-ip 127.0.0.1 --rpc-bind-port 18081
+# --log-level 0 ...; --prune-blockchain ONLY where monero_prune (node-c).
+
+# Node-access contract (plan §4 + fact #2628 gap 2): RPC binds loopback
+# :18081 restricted, and the ONLY way in is the cloudflared tunnel ingress
+# rule for that port, which exists only together with the Cloudflare Access
+# service-token application templates (roles/cloudflared/templates/
+# cf-access-self-hosted.json.j2 + cf-access-rpc.json.j2). Assert the
+# contract up front so no future var drift can expose 18081 without Access.
+- name: Assert RPC contract — loopback :18081, --restricted-rpc, Access-fronted tunnel
+  ansible.builtin.assert:
+    that:
+      - monero_rpc_port | int == 18081
+      - "'--restricted-rpc' in monero_flags_extra"
+      - "'--rpc-bind-ip 127.0.0.1' in monero_flags_extra"
+      - "'--rpc-bind-port ' ~ monero_rpc_port in monero_flags_extra"
+      - cf_tunnel_hostname is defined
+      - cf_access_aud_tag is defined
+      - cloudflared_tunnel is defined
+    fail_msg: >-
+      node-access contract violated: RPC must bind 127.0.0.1:18081 with
+      --restricted-rpc (monero_flags_extra), and the tunnel must be
+      Access-fronted (cf_tunnel_hostname + cf_access_aud_tag +
+      cloudflared_tunnel defined) so the single 18081 ingress rule in the
+      rendered cloudflared config is never publicly reachable without the
+      CF-Access-Client-Id / CF-Access-Client-Secret headers.
+
+- name: monero user
+  ansible.builtin.user:
+    name: monero
+    system: true
+    home: /var/lib/monero
+    create_home: true
+    shell: /usr/sbin/nologin
+
+- name: GPG verification keyring directory
+  ansible.builtin.file:
+    path: /usr/share/keyrings
+    state: directory
+    mode: "0755"
+
+- name: binaryFate signing key (armored, from the monero source repo)
+  ansible.builtin.get_url:
+    url: "{{ monero_gpg_key_url }}"
+    dest: /usr/share/keyrings/monero-binaryfate.asc
+    mode: "0644"
+  register: monero_gpg_keyfile
+
+- name: Dearmor the signing key into a keyring
+  ansible.builtin.command:
+    cmd: >-
+      gpg --no-default-keyring
+      --keyring /usr/share/keyrings/monero-binaryfate.gpg
+      --import {{ monero_gpg_keyfile.dest }}
+  changed_when: false
+
+- name: Signing key fingerprint matches the pin
+  ansible.builtin.shell:
+    cmd: >-
+      gpg --no-default-keyring
+      --keyring /usr/share/keyrings/monero-binaryfate.gpg
+      --list-keys --with-colons
+      | awk -F: '$1=="fpr"{print $10; exit}'
+  register: monero_fpr
+  changed_when: false
+
+- name: Assert the imported key is binaryFate
+  ansible.builtin.assert:
+    that:
+      - monero_fpr.stdout | trim == monero_gpg_fingerprint
+    fail_msg: "unexpected GPG fingerprint: {{ monero_fpr.stdout | trim }}"
+
+- name: Fetch signed hashes.txt and its detached signature
+  ansible.builtin.get_url:
+    url: "https://www.getmonero.org/downloads/{{ item }}"
+    dest: "/var/lib/monero/{{ item }}"
+    mode: "0644"
+  loop: [hashes.txt, hashes.txt.sig]
+
+- name: Verify hashes.txt against binaryFate's signature
+  ansible.builtin.command:
+    cmd: >-
+      gpg --no-default-keyring
+      --keyring /usr/share/keyrings/monero-binaryfate.gpg
+      --verify /var/lib/monero/hashes.txt.sig /var/lib/monero/hashes.txt
+  changed_when: false
+
+- name: Download pinned monerod release
+  ansible.builtin.get_url:
+    url: "{{ monero_download_base }}/{{ monero_archive }}"
+    dest: "/var/lib/monero/{{ monero_archive }}"
+    checksum: "sha256:{{ monero_sha256 }}"
+    mode: "0644"
+  become_user: monero
+
+- name: Unpack monerod
+  ansible.builtin.unarchive:
+    src: "/var/lib/monero/{{ monero_archive }}"
+    dest: /var/lib/monero
+    remote_src: true
+    creates: "/var/lib/monero/monero-x86_64-linux-gnu-{{ monero_version }}/monerod"
+
+- name: Link monerod into PATH
+  ansible.builtin.file:
+    src: "/var/lib/monero/monero-x86_64-linux-gnu-{{ monero_version }}/monerod"
+    dest: /usr/local/bin/monerod
+    state: link
+
+- name: monerod systemd unit
+  ansible.builtin.template:
+    src: monerod.service.j2
+    dest: /etc/systemd/system/monerod.service
+    mode: "0644"
+  notify: restart monerod
+
+- name: monerod data directory
+  ansible.builtin.file:
+    path: /var/lib/monero/.bitmonero
+    state: directory
+    owner: monero
+    group: monero
+    mode: "0750"
+
+- name: Optional fast-start LMDB sync from a verified node-a snapshot (WireGuard rsync)
+  ansible.builtin.command:
+    argv:
+      - rsync
+      - -a
+      - --delete
+      - "{{ monero_rsync_source }}"
+      - /var/lib/monero/.bitmonero/
+  when: monero_rsync_source is defined
+  become_user: monero
+  notify: restart monerod
+
+- name: Enable monerod
+  ansible.builtin.systemd:
+    name: monerod
+    enabled: true
+    state: started
+    daemon_reload: true

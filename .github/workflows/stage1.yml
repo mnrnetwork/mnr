@@ -1,0 +1,84 @@
+# Stage 1 acceptance — behavioural edge regressions only.
+#
+# The rest of the Stage 1 CI (per-package typecheck + vitest, security gates
+# G1–G5, YAML/script lint, npm audit) lives in .github/workflows/ci.yml as
+# the edge-unit / billing-unit / security-gates jobs (commit 2b16277). The
+# duplicate job set that used to live here (typescript matrix, security-gates,
+# yaml-and-scripts, dependency-audit) was removed — every job below is unique
+# coverage not present in ci.yml.
+#
+# Security gates (goal #2252) run in ci.yml:
+#   - no token / Authorization / secret value ever reaches a log sink
+#   - header allow-list regression (static + behavioural)
+#   - admin / denied methods resolve to DENY (-32601)
+#   - every monerod / node-agent Ansible unit carries --restricted-rpc with
+#     a loopback (127.0.0.1) RPC bind (assert_restricted_rpc.py G1/G4); the
+#     test compose mesh is verified separately by G5 — --stagenet +
+#     --restricted-rpc on every monerod service and image tag == infra pin.
+#     NOTE: the compose containers bind 0.0.0.0 INTERNALLY behind the socat
+#     tunnel stand-in, so no loopback-bind assertion applies to that mesh.
+#   - npm audit --audit-level=high for every package
+name: stage1
+
+on:
+  pull_request:
+    paths:
+      - "apps/edge/**"
+      - ".github/workflows/stage1.yml"
+  push:
+    branches: [main]
+    paths:
+      - "apps/edge/**"
+      - ".github/workflows/stage1.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage1-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  edge-security-regressions:
+    name: edge — header allow-list + deny-method behaviour
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/edge/package-lock.json
+
+      - name: install
+        working-directory: apps/edge
+        run: npm ci --no-audit --no-fund
+
+      # Behavioural half of tests/security/assert_header_allowlist.sh: prove
+      # only the allow-listed headers reach a node (no client IP, no client UA,
+      # no Authorization / cookies) and the gateway UA is pinned.
+      - name: header allow-list regression
+        working-directory: apps/edge
+        run: npx vitest run test/gateway.test.ts -t "allow-listed headers"
+
+      # Admin / mining / logging methods must resolve to DENY; wallet-RPC
+      # methods must return -32601 with the out-of-scope hint.
+      - name: method policy resolves to DENY
+        working-directory: apps/edge
+        run: npx vitest run test/gateway.test.ts -t "method policy surface"
+
+      # Rotation + auth semantics are security-relevant too; they are cheap.
+      - name: auth semantics
+        working-directory: apps/edge
+        run: 'npx vitest run test/gateway.test.ts -t "auth: path token"'
+
+      - name: rotation semantics
+        working-directory: apps/edge
+        run: npx vitest run test/gateway.test.ts -t "rotation:"

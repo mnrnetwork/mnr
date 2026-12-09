@@ -1,0 +1,16 @@
+#!/bin/sh
+# mnr nightly LMDB backup of node-a (plan §4): monero-blockchain-export of
+# the live LMDB to /var/backups/monero, rotated to monero_backup_retention
+# days. Purpose: fast rebuild of the mesh, NOT data safety (chain is public).
+set -eu
+SRC="/var/lib/monero/.bitmonero"
+DEST="{{ monero_backup_dir }}"
+RET="{{ monero_backup_retention }}"
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$DEST"
+monero-blockchain-export --db "$SRC" --disable-block-db \
+  --output-file "$DEST/chain-$STAMP.bin" --resume 2>>"$DEST/export.log" \
+  || logger -t mnr-backup -p daemon.err "monero-blockchain-export failed (see $DEST/export.log)"
+# Rotate: keep the newest $RET exports.
+ls -1t "$DEST"/chain-*.bin 2>/dev/null | tail -n +$((RET + 1)) | xargs -r rm -f
+logger -t mnr-backup "LMDB export finished: chain-$STAMP.bin"

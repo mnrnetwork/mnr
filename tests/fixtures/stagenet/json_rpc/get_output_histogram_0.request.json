@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"0","method":"get_output_histogram","params":{"amounts":[0],"min_count":0,"max_count":1000,"unlocked":true}}

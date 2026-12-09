@@ -1,0 +1,8 @@
+{
+  "error": {
+    "code": -2,
+    "message": "Requested block height: 1 greater than current top block height: 0"
+  },
+  "id": "0",
+  "jsonrpc": "2.0"
+}

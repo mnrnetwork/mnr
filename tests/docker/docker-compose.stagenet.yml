@@ -1,0 +1,190 @@
+# mnr Stage 1 — stagenet integration mesh (plan §4, §8)
+#
+# 3 monerod nodes on STAGENET: node-a + node-b full, node-c pruned, each
+# behind a socat "cloudflared" stand-in so the Worker talks to tunnel ports
+# exactly like production (tests never touch the real Cloudflare network).
+#
+#   host 18081 → node-a RPC      host 18091 → tunnel-a → node-a
+#   host 18082 → node-b RPC      host 18092 → tunnel-b → node-b
+#   host 18083 → node-c RPC      host 18093 → tunnel-c → node-c
+#
+# The Worker (wrangler dev / miniflare) is pointed at the tunnel ports.
+#
+# SECURITY: every monerod here runs with `--restricted-rpc`; that is also
+# asserted in CI by tests/security/assert_restricted_rpc.py. Nothing in this
+# stack exposes monero-wallet-rpc (permanently out of scope, plan §1).
+#
+# Image policy: pinned to the same release as
+# infra/ansible/group_vars/all.yml (`monero_version`). The tag form drops the
+# leading `v` (Docker Hub uses 0.18.5.5). Verify the digest once with
+#   docker manifest inspect monero/monero:0.18.5.5 | grep digest
+# and pin `@sha256:…` here if your supply-chain policy requires digests.
+#
+# Usage:  docker compose -f tests/docker/docker-compose.stagenet.yml up -d --wait
+#         docker compose -f tests/docker/docker-compose.stagenet.yml down -v
+
+name: mnr-stagenet
+
+x-monerod-common: &monerod-common
+  image: monero/monero:0.18.5.5
+  restart: "no"
+  stop_grace_period: 30s
+  # RPC get_info healthcheck, 2 s client timeout, on the legacy /get_info
+  # endpoint. curl when the image ships it, otherwise bash /dev/tcp (Ubuntu
+  # base); the watchdog is duplicated host-side in wait-for-nodes.sh.
+  healthcheck:
+    test:
+      - CMD-SHELL
+      - >
+        if command -v curl >/dev/null 2>&1; then
+          curl -fsS --max-time 2 -H 'Content-Type: application/json'
+          --data '{"jsonrpc":"2.0","id":"0","method":"get_info"}'
+          http://127.0.0.1:18081/json_rpc >/dev/null;
+        else
+          bash -c 'exec 3<>/dev/tcp/127.0.0.1/18081; printf "GET /get_info HTTP/1.0\r\n\r\n" >&3; timeout 2 cat <&3 | grep -q "\"status\""';
+        fi
+    interval: 5s
+    timeout: 3s
+    retries: 120
+    start_period: 20s
+
+services:
+  monerod-a:
+    <<: *monerod-common
+    command:
+      - --non-interactive
+      - --stagenet
+      - --restricted-rpc
+      - --rpc-bind-ip
+      - 0.0.0.0
+      - --rpc-bind-port
+      - "18081"
+      - --confirm-external-bind
+      - --rpc-ssl
+      - disabled
+      - --p2p-bind-ip
+      - 0.0.0.0
+      - --p2p-bind-port
+      - "18080"
+      - --log-level
+      - "1"
+      - --data-dir
+      - /home/monero/.bitmonero
+      - --max-concurrency
+      - "4"
+      - --db-sync-mode
+      - safe
+    ports:
+      - "18081:18081"
+    # Optional tc mode of tests/chaos/latency-2s.sh: `tc netem delay 2000ms`
+    # on this node's egress. The default mode is the portable Node delay-proxy
+    # shim and does not need this capability.
+    cap_add:
+      - NET_ADMIN
+
+  monerod-b:
+    <<: *monerod-common
+    command:
+      - --non-interactive
+      - --stagenet
+      - --restricted-rpc
+      - --rpc-bind-ip
+      - 0.0.0.0
+      - --rpc-bind-port
+      - "18081"
+      - --confirm-external-bind
+      - --rpc-ssl
+      - disabled
+      - --p2p-bind-ip
+      - 0.0.0.0
+      - --p2p-bind-port
+      - "18080"
+      - --log-level
+      - "1"
+      - --data-dir
+      - /home/monero/.bitmonero
+      - --max-concurrency
+      - "4"
+      - --db-sync-mode
+      - safe
+    ports:
+      - "18082:18081"
+
+  # node-c: the ONLY pruned node (plan §4). --prune-blockchain is present
+  # here and nowhere else; CI asserts the inventory mirrors this.
+  monerod-c:
+    <<: *monerod-common
+    command:
+      - --non-interactive
+      - --stagenet
+      - --restricted-rpc
+      - --rpc-bind-ip
+      - 0.0.0.0
+      - --rpc-bind-port
+      - "18081"
+      - --confirm-external-bind
+      - --rpc-ssl
+      - disabled
+      - --p2p-bind-ip
+      - 0.0.0.0
+      - --p2p-bind-port
+      - "18080"
+      - --log-level
+      - "1"
+      - --data-dir
+      - /home/monero/.bitmonero
+      - --max-concurrency
+      - "4"
+      - --db-sync-mode
+      - safe
+      - --prune-blockchain
+    ports:
+      - "18083:18081"
+  # cloudflared stand-ins: a TCP forwarder per node. Stopping tunnel-a is
+  # "stop cloudflared" in chaos terms — the Worker must fail over.
+  tunnel-a:
+    image: alpine/socat:1.8.0.0
+    restart: "no"
+    command: ["TCP-LISTEN:18081,fork,reuseaddr", "TCP:monerod-a:18081"]
+    ports:
+      - "18091:18081"
+    depends_on:
+      - monerod-a
+    healthcheck:
+      test: ["CMD", "socat", "-u", "/dev/null", "TCP:127.0.0.1:18081"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  tunnel-b:
+    image: alpine/socat:1.8.0.0
+    restart: "no"
+    command: ["TCP-LISTEN:18081,fork,reuseaddr", "TCP:monerod-b:18081"]
+    ports:
+      - "18092:18081"
+    depends_on:
+      - monerod-b
+    healthcheck:
+      test: ["CMD", "socat", "-u", "/dev/null", "TCP:127.0.0.1:18081"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  tunnel-c:
+    image: alpine/socat:1.8.0.0
+    restart: "no"
+    command: ["TCP-LISTEN:18081,fork,reuseaddr", "TCP:monerod-c:18081"]
+    ports:
+      - "18093:18081"
+    depends_on:
+      - monerod-c
+    healthcheck:
+      test: ["CMD", "socat", "-u", "/dev/null", "TCP:127.0.0.1:18081"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  monerod-a-data:
+  monerod-b-data:
+  monerod-c-data:

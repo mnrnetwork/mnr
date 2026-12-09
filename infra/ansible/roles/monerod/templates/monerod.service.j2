@@ -1,0 +1,26 @@
+# {{ ansible_managed }}
+# Restricted RPC bound to loopback ONLY (plan §4): the public path is
+# cloudflared behind Cloudflare Access — /healthz to node-agent, everything
+# else to this RPC port; nothing else listens publicly except P2P.
+# --prune-blockchain is added solely on nodes with monero_prune (node-c).
+[Unit]
+Description=Monero full node (mnr Stage 1 mesh, {{ monero_provider | default("unknown provider") }})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=monero
+Group=monero
+ExecStart=/usr/local/bin/monerod --non-interactive {{ monero_flags_extra }}{% if monero_prune %} --prune-blockchain{% endif %}
+
+Restart=always
+RestartSec=10
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/monero
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

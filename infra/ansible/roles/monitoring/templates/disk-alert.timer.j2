@@ -1,0 +1,10 @@
+# {{ ansible_managed }}
+[Unit]
+Description=mnr disk alert timer
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"0","method":"get_output_distribution","params":{"amounts":[0],"from_height":0,"to_height":0,"cumulative":true,"binary":false}}

@@ -59,3 +59,92 @@ jobs:
       - run: pipx install ansible-core
       - run: ansible-galaxy collection install community.general
       - run: ansible-playbook -i deploy/inventory.example.yml deploy/site.yml --syntax-check
+
+  # ── Stage 1 (apps/edge) — typecheck + unit/integration vitest per PR ────────
+  edge-unit:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/edge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/edge/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  # ── Stage 1 (services/billing) — typecheck + vitest + tsc build ─────────────
+  billing-unit:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/billing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: services/billing/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  # ── Stage 1 security gates (plan §8) ────────────────────────────────────────
+  # Every gate is a plain script under tests/security/ so the same assertion
+  # runs locally and in CI, with no TypeScript toolchain needed.
+  security-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: workflow YAML parses
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet --break-system-packages pyyaml
+          python3 - <<'PY'
+          import glob, yaml
+          for path in sorted(glob.glob('.github/workflows/*.yml')):
+              yaml.safe_load(open(path))
+              print('ok', path)
+          PY
+      - name: token/Authorization never reaches a log sink (grep gate)
+        run: python3 tests/security/no_token_logging.py
+      - name: header allow-list regression gate (no client IP / auth / cookie)
+        run: bash tests/security/assert_header_allowlist.sh
+      - name: admin/denied methods resolve to DENY + deny-by-default
+        run: python3 tests/security/assert_deny_methods.py
+      - name: every monerod/node unit carries --restricted-rpc (infra syntax)
+        run: python3 tests/security/assert_restricted_rpc.py
+      - name: chaos + harness scripts are syntactically valid
+        run: |
+          for f in tests/chaos/*.sh tests/integration/*.sh; do bash -n "$f"; done
+          python3 -m py_compile tests/security/*.py tests/integration/*.py
+          node --check tests/integration/fixture-node.mjs
+          node --check tests/chaos/delay-proxy.mjs
+          node --check tests/chaos/fork-sim.mjs
+      - name: stagenet compose file is valid (compose v2)
+        run: docker compose -f tests/docker/docker-compose.stagenet.yml config --quiet
+      - name: dependency audit (high) — apps/edge
+        working-directory: apps/edge
+        run: npm audit --audit-level=high
+      - name: dependency audit (high) — services/billing
+        working-directory: services/billing
+        run: npm audit --audit-level=high
+      # Rust workspace supply-chain audit (root Cargo.toml workspace):
+      # cargo-audit is a standalone binary (parses Cargo.lock directly, no
+      # cargo toolchain needed in this job). No continue-on-error / || true:
+      # a high-or-worse advisory fails the job.
+      - name: install cargo-audit (pinned action)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: dependency audit (cargo) — Rust workspace
+        run: cargo audit
+

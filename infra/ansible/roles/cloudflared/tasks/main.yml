@@ -1,0 +1,79 @@
+# cloudflared: the ONLY public ingress. The tunnel dials out; inbound is
+# closed except P2P. Two ingress rules on one hostname (/healthz ->
+# node-agent, everything else -> monerod restricted RPC on loopback) plus a
+# 404 catch-all. Cloudflare Access (service-token policies, see
+# templates/cf-access-self-hosted.json.j2 and templates/cf-access-rpc.json.j2)
+# fronts the tunnel hostname, so neither the node-agent nor monerod RPC is
+# reachable — including for the gateway Worker and HealthProber — without the
+# CF-Access-Client-Id / CF-Access-Client-Secret headers.
+- name: Download pinned cloudflared binary
+  ansible.builtin.get_url:
+    url: "https://github.com/cloudflare/cloudflared/releases/download/{{ cloudflared_version }}/cloudflared-linux-amd64"
+    dest: /usr/local/bin/cloudflared
+    checksum: "sha256:{{ cloudflared_sha256 }}"
+    mode: "0755"
+
+- name: cloudflared config directory
+  ansible.builtin.file:
+    path: /etc/cloudflared
+    state: directory
+    owner: root
+    mode: "0755"
+
+- name: Tunnel config — /healthz to loopback node-agent, everything else to
+        loopback monerod RPC, 404 catch-all last
+  ansible.builtin.template:
+    src: config.yml.j2
+    dest: /etc/cloudflared/config.yml
+    mode: "0640"
+  notify: restart cloudflared
+
+- name: Tunnel credentials file
+  ansible.builtin.copy:
+    content: "{{ vault_cloudflared_credentials }}"
+    dest: "/etc/cloudflared/{{ cloudflared_tunnel }}.json"
+    owner: root
+    mode: "0600"
+  no_log: true
+  when: cloudflared_tunnel is defined
+
+- name: cloudflared systemd unit
+  ansible.builtin.template:
+    src: cloudflared.service.j2
+    dest: /etc/systemd/system/cloudflared.service
+    mode: "0644"
+  notify: restart cloudflared
+
+- name: Enable cloudflared
+  ansible.builtin.systemd:
+    name: cloudflared
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Cloudflare Access self-hosted application template (render for the
+        infra repo; applied via dashboard/API — nodes stay unreachable
+        without the service token)
+  ansible.builtin.template:
+    src: cf-access-self-hosted.json.j2
+    dest: "/etc/cloudflared/cf-access-{{ inventory_hostname }}.json"
+    mode: "0640"
+
+- name: Cloudflare Access application template for the RPC hostname (fronts
+        the monerod :{{ monero_rpc_port }} ingress rule; applied via
+        dashboard/API — clients must send cf-access-client-id/secret headers
+        for every RPC request)
+  ansible.builtin.template:
+    src: cf-access-rpc.json.j2
+    dest: "/etc/cloudflared/cf-access-rpc-{{ inventory_hostname }}.json"
+    mode: "0640"
+
+- name: Assert the rendered tunnel config — exactly one ingress rule targets
+        the RPC port and the catch-all 404 rule is last
+  ansible.builtin.shell:
+    cmd: |
+      set -eu
+      n=$(grep -c 'service: http://127.0.0.1:{{ monero_rpc_port }}$' /etc/cloudflared/config.yml)
+      test "$n" -eq 1
+      awk '/service:/{last=$0} END{exit !(last ~ /http_status:404/)}' /etc/cloudflared/config.yml
+    changed_when: false

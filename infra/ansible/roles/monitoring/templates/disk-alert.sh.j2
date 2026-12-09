@@ -1,0 +1,10 @@
+#!/bin/sh
+# mnr disk alert (plan §4): log + journald when the data volume runs low.
+# Threshold from group_vars; called by mnr-disk-alert.timer every 5 min.
+THRESHOLD="{{ disk_alert_threshold_pct }}"
+MOUNT="/var/lib/monero"
+USAGE=$(df --output=pcent "$MOUNT" | tail -1 | tr -dc '0-9')
+if [ -n "$USAGE" ] && [ "$USAGE" -ge "$THRESHOLD" ]; then
+  logger -t mnr-disk-alert -p daemon.crit \
+    "disk ${USAGE}% full on ${MOUNT} (threshold ${THRESHOLD}%)"
+fi

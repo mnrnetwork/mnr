@@ -1,0 +1,20 @@
+- name: node-agent script
+  ansible.builtin.copy:
+    src: healthz.py
+    dest: /usr/local/lib/mnr-node-agent/healthz.py
+    mode: "0755"
+  notify: restart node-agent
+
+- name: node-agent systemd unit
+  ansible.builtin.template:
+    src: node-agent.service.j2
+    dest: /etc/systemd/system/node-agent.service
+    mode: "0644"
+  notify: restart node-agent
+
+- name: Enable node-agent
+  ansible.builtin.systemd:
+    name: node-agent
+    enabled: true
+    state: started
+    daemon_reload: true

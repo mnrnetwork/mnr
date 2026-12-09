@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.run/
+.wrangler-state/
+*.pid
+*.log
+.seed-*.json

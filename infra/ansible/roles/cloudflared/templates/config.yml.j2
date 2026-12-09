@@ -1,0 +1,28 @@
+# {{ ansible_managed }}
+# Two ingress rules on the SAME tunnel hostname, plus the catch-all:
+#   1. /healthz            -> node-agent liveness (loopback :18082)
+#   2. everything else     -> monerod restricted RPC (loopback :18081):
+#      POST /json_rpc plus the legacy .bin wire paths the Worker forwards
+#   3. no hostname match   -> http_status:404 (must stay LAST)
+#
+# HOSTNAME CONTRACT: {{ cf_tunnel_hostname }} MUST equal, verbatim, the host
+# of NODE_A_URL / NODE_B_URL / NODE_C_URL / NODE_URLS in
+# apps/edge/wrangler.toml (currently node-a.INTERNAL_DOMAIN etc.) — the
+# gateway Worker calls `${node.url}/json_rpc` and the HealthProber POSTs to
+# the bare node URL, so the tunnel hostname and the Worker var must agree or
+# every dispatch/probe misses. See infra/README.md.
+#
+# Cloudflare Access fronts the hostname (see templates/cf-access-self-hosted.json.j2
+# and templates/cf-access-rpc.json.j2): any request without the
+# CF-Access-Client-Id / CF-Access-Client-Secret service-token headers is
+# rejected before it ever reaches node-agent or monerod.
+tunnel: {{ cloudflared_tunnel }}
+credentials-file: /etc/cloudflared/{{ cloudflared_tunnel }}.json
+
+ingress:
+  - hostname: {{ cf_tunnel_hostname }}
+    path: /healthz
+    service: http://{{ node_agent_bind }}:{{ node_agent_port }}
+  - hostname: {{ cf_tunnel_hostname }}
+    service: http://127.0.0.1:{{ monero_rpc_port }}
+  - service: http_status:404

@@ -1,0 +1,17 @@
+# {{ ansible_managed }}
+[Unit]
+Description=mnr node-agent /healthz (plan §4)
+After=network-online.target monerod.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/lib/mnr-node-agent/healthz.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

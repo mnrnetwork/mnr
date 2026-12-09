@@ -1,0 +1,8 @@
+{
+  "error": {
+    "code": -5,
+    "message": "Failed to get output distribution"
+  },
+  "id": "0",
+  "jsonrpc": "2.0"
+}

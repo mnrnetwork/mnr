@@ -1,0 +1,53 @@
+# Copy to internal/infra/ansible/inventory.yml and fill in. Secrets via
+# ansible-vault (ansible-vault encrypt_string), never in plaintext.
+#
+# Stage 1 mesh (plan §4): 3 nodes — 2 full (node-a, node-b) + 1 pruned
+# (node-c) — on 3 different providers AND 3 different ASNs. Only the Monero
+# P2P port (18080) is publicly inbound; RPC and node-agent are loopback and
+# reached through cloudflared behind a Cloudflare Access service token.
+all:
+  vars:
+    ansible_user: root
+    # Per-node Cloudflare Access service token audience tag shared with the
+    # gateway Worker; the real token values live in the Worker env, this is
+    # only the policy AUD tag the tunnel checks.
+    cf_access_aud_tag: "MNR_NODE_TUNNEL"
+    # HOSTNAME CONTRACT: cf_tunnel_hostname is set per-host below and MUST
+    # equal, verbatim, the host of the matching NODE_x_URL / NODE_URLS entry
+    # in apps/edge/wrangler.toml (placeholder host "node-X.INTERNAL_DOMAIN"
+    # until the real domain is chosen — then update BOTH files together).
+    # The tunnel config routes /healthz to node-agent and every other path
+    # (POST /json_rpc, legacy .bin endpoints) to monerod RPC on :18081;
+    # clients must send cf-access-client-id / cf-access-client-secret headers.
+  children:
+    monero_node:
+      children:
+        monero_full:
+          hosts:
+            node-a:
+              ansible_host: 203.0.113.10   # provider 1 / ASN 1 — Hetzner (example)
+              cf_tunnel_hostname: node-a.INTERNAL_DOMAIN  # == wrangler.toml NODE_A_URL host
+              monero_provider: hetzner
+              monero_asn: 24940
+              # node-a is the backup source: nightly LMDB export (plan §4).
+              monero_backup_enabled: true
+            node-b:
+              ansible_host: 203.0.113.20   # provider 2 / ASN 2 — OVH (example)
+              cf_tunnel_hostname: node-b.INTERNAL_DOMAIN  # == wrangler.toml NODE_B_URL host
+              monero_provider: ovh
+              monero_asn: 16276
+              monero_backup_enabled: false
+        monero_pruned:
+          hosts:
+            node-c:
+              ansible_host: 203.0.113.30   # provider 3 / ASN 3 — Vultr (example)
+              cf_tunnel_hostname: node-c.INTERNAL_DOMAIN  # == wrangler.toml NODE_C_URL host
+              monero_provider: vultr
+              monero_asn: 20473
+              # The ONLY node that prunes (group var below, not a host flag
+              # slip): adds --prune-blockchain to monerod.
+              monero_prune: true
+              monero_backup_enabled: false
+    # Fresh nodes brought up fast: rsync node-a's verified LMDB over
+    # WireGuard instead of syncing from peers for days (plan §4).
+    # monero_rsync_source: "node-a:/var/lib/monero/.bitmonero"

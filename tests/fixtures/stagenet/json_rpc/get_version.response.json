@@ -1,0 +1,60 @@
+{
+  "id": "0",
+  "jsonrpc": "2.0",
+  "result": {
+    "current_height": 1,
+    "hard_forks": [{
+      "height": 1,
+      "hf_version": 1
+    },{
+      "height": 32000,
+      "hf_version": 2
+    },{
+      "height": 33000,
+      "hf_version": 3
+    },{
+      "height": 34000,
+      "hf_version": 4
+    },{
+      "height": 35000,
+      "hf_version": 5
+    },{
+      "height": 36000,
+      "hf_version": 6
+    },{
+      "height": 37000,
+      "hf_version": 7
+    },{
+      "height": 176456,
+      "hf_version": 8
+    },{
+      "height": 177176,
+      "hf_version": 9
+    },{
+      "height": 269000,
+      "hf_version": 10
+    },{
+      "height": 269720,
+      "hf_version": 11
+    },{
+      "height": 454721,
+      "hf_version": 12
+    },{
+      "height": 675405,
+      "hf_version": 13
+    },{
+      "height": 676125,
+      "hf_version": 14
+    },{
+      "height": 1151000,
+      "hf_version": 15
+    },{
+      "height": 1151720,
+      "hf_version": 16
+    }],
+    "release": true,
+    "status": "OK",
+    "untrusted": false,
+    "version": 196624
+  }
+}

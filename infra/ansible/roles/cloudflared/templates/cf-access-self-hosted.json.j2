@@ -1,0 +1,24 @@
+{
+  "//": "{{ ansible_managed }} — Cloudflare Access self-hosted application for this node's tunnel hostname. Applied once per node via the Zero Trust dashboard or API; the gateway Worker presents the service token (CF-Access-Client-Id / CF-Access-Client-Secret) on every request, so the node is unreachable without it.",
+  "name": "mnr-node-{{ inventory_hostname }}",
+  "domain": "{{ cf_tunnel_hostname }}",
+  "aud": "{{ cf_access_aud_tag }}",
+  "type": "svc",
+  "cors_headers": [],
+  "policies": [
+    {
+      "id": "allow-gateway-service-token",
+      "name": "gateway Worker service token only",
+      "decision": "allow",
+      "include": [
+        { "aud": "{{ cf_access_aud_tag }}" }
+      ],
+      "authenticate": [
+        { "id": "svc-token", "args": [] }
+      ]
+    }
+  ],
+  "app_logo": null,
+  "allowed_idps": [],
+  "auto_redirect_to_identity": false
+}

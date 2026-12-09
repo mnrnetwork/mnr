@@ -7,3 +7,6 @@ opencode.json
 # local relay config may hold upstream secrets
 /relay.toml
 dist/
+
+# node (services/billing)
+node_modules/

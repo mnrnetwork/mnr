@@ -1,0 +1,53 @@
+{
+  "_provenance": "Generated 2026-12-09 offline by a python3 script independent of the TypeScript implementation. Token literals are fixed strings (slices/repeats of the base58 alphabet 1-9A-HJ-NP-Za-km-z, validated in python against the shape sub_ + 40..60 base58 chars). expected_sha256 computed with: python3 -c \"import hashlib,sys;print(hashlib.sha256(sys.argv[1].encode()).hexdigest())\" <token>  (python hashlib, not the TS webcrypto path). expected_kv_key = \"tok:\" + digest. Malformed cases carry only expected_is_token: false.",
+  "cases": [
+    {
+      "name": "minted-shape-40",
+      "token": "sub_123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefg",
+      "expected_is_token": true,
+      "expected_sha256": "1b46c872cdd17d47e25d6b3711c15cccf34f9acfb440fe355549fde76c2a4b28",
+      "expected_kv_key": "tok:1b46c872cdd17d47e25d6b3711c15cccf34f9acfb440fe355549fde76c2a4b28"
+    },
+    {
+      "name": "minted-shape-43",
+      "token": "sub_6789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnop",
+      "expected_is_token": true,
+      "expected_sha256": "251f0c1f581bdc6390215f1df531562fe8f1982fe8617ef564e1e19ea3f7ef70",
+      "expected_kv_key": "tok:251f0c1f581bdc6390215f1df531562fe8f1982fe8617ef564e1e19ea3f7ef70"
+    },
+    {
+      "name": "minted-shape-44",
+      "token": "sub_BCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuv",
+      "expected_is_token": true,
+      "expected_sha256": "8ae4fe7b9e9ff38ea530501aed0b485898c0d67f5c23b9ef360051a360d0e789",
+      "expected_kv_key": "tok:8ae4fe7b9e9ff38ea530501aed0b485898c0d67f5c23b9ef360051a360d0e789"
+    },
+    {
+      "name": "minted-shape-60",
+      "token": "sub_123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz12",
+      "expected_is_token": true,
+      "expected_sha256": "c550a0379fe5ba04890c417dddad3629cc76edc39e868dbe886899df9f6d3b9b",
+      "expected_kv_key": "tok:c550a0379fe5ba04890c417dddad3629cc76edc39e868dbe886899df9f6d3b9b"
+    },
+    {
+      "name": "malformed-empty",
+      "token": "",
+      "expected_is_token": false
+    },
+    {
+      "name": "malformed-wrong-prefix",
+      "token": "xwb_6789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnop",
+      "expected_is_token": false
+    },
+    {
+      "name": "malformed-non-base58-char",
+      "token": "sub_023456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefg",
+      "expected_is_token": false
+    },
+    {
+      "name": "malformed-too-short",
+      "token": "sub_123456789ABCDEFGHJKL",
+      "expected_is_token": false
+    }
+  ]
+}

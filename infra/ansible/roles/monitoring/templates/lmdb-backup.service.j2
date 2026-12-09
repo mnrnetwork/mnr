@@ -1,0 +1,10 @@
+# {{ ansible_managed }}
+[Unit]
+Description=mnr nightly LMDB backup (node-a, plan §4)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/mnr-monitoring/lmdb-backup.sh
+
+[Install]
+WantedBy=multi-user.target

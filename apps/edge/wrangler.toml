@@ -1,0 +1,61 @@
+# gateway-edge — Monero RPC Gateway Worker (Stage 1 plan §3, §6)
+#
+# Health-module bindings + cron re-arm trigger (plan §3.5) are specified
+# here; the request-path owner (dispatch/auth/cache) adds TENANT_DO and any
+# further bindings/vars marked below. Placeholder ids (REPLACE_ME) are set
+# from infra/cloudflare terraform before deploy.
+
+name = "gateway-edge"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+# 1-minute cron: re-arms the HealthProber alarm if it ever died. The Worker
+# entry's scheduled() must call rearmFromCron(env) (src/do/HealthProber.ts).
+triggers = { crons = ["* * * * *"] }
+
+# --- health module (plan §3.5) ------------------------------------------------
+
+# Shared KV namespace: auth cache `tok:<sha256>` (billing-written) + health
+# snapshot under key `health:snapshot` (prober-written, Worker reads every
+# 10 s; DO consulted when the KV copy is >30 s old).
+[[kv_namespaces]]
+binding = "MNR_KV"
+id = "REPLACE_ME"
+
+[[durable_objects.bindings]]
+name = "HEALTH_STATE"
+class_name = "GatewayState"
+
+[[durable_objects.bindings]]
+name = "HEALTH_PROBER"
+class_name = "HealthProber"
+
+# One DO per tenant (src/do/TenantDO.ts): auth truth, quota counters and the
+# 24 h rotation grace window. Sovereign tenants use `<tenant_id>:<shard>`
+# names; the class is shard-agnostic.
+[[durable_objects.bindings]]
+name = "TENANT_DO"
+class_name = "TenantDO"
+
+[[migrations]]
+tag = "v1"
+new_classes = ["HealthProber", "GatewayState", "TenantDO"]
+
+# Tunnel URLs of the three monerod nodes (Cloudflare Access service token is
+# attached at the tunnel / via ACCESS_CLIENT_ID+SECRET vars, not the URL).
+# node-a full (Hetzner), node-b full (OVH), node-c pruned (Vultr).
+[vars]
+NODE_A_URL = "https://node-a.INTERNAL_DOMAIN"
+NODE_B_URL = "https://node-b.INTERNAL_DOMAIN"
+NODE_C_URL = "https://node-c.INTERNAL_DOMAIN"
+NODE_PRUNED_IDS = "c"
+# Round-robin fallback list for the stale-snapshot path (dispatch.ts):
+NODE_URLS = "https://node-a.INTERNAL_DOMAIN,https://node-b.INTERNAL_DOMAIN,https://node-c.INTERNAL_DOMAIN"
+
+# --- gateway request path (plan §3.1–3.4): owned by the edge worker ---------
+# Secrets (set with `wrangler secret put`, never committed):
+#   ACCESS_CLIENT_ID / ACCESS_CLIENT_SECRET — Cloudflare Access service token
+#   forwarded to the nodes via the tunnel (plan §3.4 header allow-list).
+# Optional: an Analytics Engine dataset binding named ANALYTICS for the
+# aggregate-only metrics in src/metrics.ts (plan §3.6).

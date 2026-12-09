@@ -1,0 +1,59 @@
+{
+  "capture": {
+    "recorded_at_utc": "2026-12-08T20:54:25Z",
+    "method": "tests/fixtures/stagenet/capture.sh (curl --noproxy '*' against loopback JSON-RPC and legacy endpoints)",
+    "endpoint": "http://127.0.0.1:18091",
+    "network_access": "loopback only; no external RPC host was contacted"
+  },
+  "node": {
+    "binary": "monerod",
+    "version": "Monero 'Fluorine Fermi' (v0.18.5.5-release)",
+    "binary_sha256": "677be0ab6a985811fac2612d076d1fa491a418679f979e8959a8c58c0a55d39d",
+    "platform": "darwin/arm64 (official monero-aarch64-apple-darwin11-v0.18.5.5 archive, SHA-256 checked against the repo's hashes.txt)",
+    "network": "stagenet",
+    "launch_flags": [
+      "--stagenet",
+      "--offline",
+      "--restricted-rpc",
+      "--rpc-bind-ip",
+      "127.0.0.1",
+      "--rpc-bind-port",
+      "18091"
+    ],
+    "get_info_offline": true,
+    "get_info_restricted": true,
+    "get_info_height": 1,
+    "top_block_height": 0,
+    "top_block_hash": "76ee3cc98646292206cd3e86f74d88b4dcc1d937088645e9b0cbca84b7ce74eb",
+    "block_count": 1,
+    "height_note": "The genesis-only offline chain reports get_info.height=1 while get_block(1) fails with 'current top block height: 0' and get_block_count is 1. Responses are stored verbatim; the height quirk is not smoothed over."
+  },
+  "files": {
+    "json_rpc/<key>.request.json": "exact request body sent",
+    "json_rpc/<key>.response.json": "exact response body received",
+    "json_rpc/<key>.http.status": "HTTP status code",
+    "json_rpc/<key>.http.headers": "raw response headers",
+    "legacy/<key>.request.json": "exact request body sent",
+    "legacy/<key>.response.json|.bin": "exact response body received",
+    "legacy/<key>.http.status": "HTTP status code",
+    "legacy/<key>.http.headers": "raw response headers"
+  },
+  "gaps": [
+    {
+      "method": "legacy epee binary streams: /get_blocks.bin, /get_hashes.bin, /get_outs.bin, /get_o_indexes.bin",
+      "observed": "HTTP 400 with a 0-byte body, both on the restricted daemon (127.0.0.1:18091) and on a second unrestricted offline daemon (127.0.0.1:18092), with JSON request bodies per the legacy docs and with minimal epee-binary bodies. /get_transaction_pool_hashes.bin did answer 200, so the HTTP path itself works.",
+      "impact": "No successful binary stream response is stored here. Method classification for these paths is still exercised by the replay suite; the body-through behaviour is not covered by a real binary sample.",
+      "recovery": "Capture from a synced stagenet node with wallet-generated epee requests (monero-wallet-cli / monero-wallet-rpc against the daemon), or determine the exact request encoding monerod v0.18.5.5 requires for these handlers."
+    },
+    {
+      "method": "get_output_distribution",
+      "observed": "JSON-RPC error -5 'Failed to get output distribution' on the genesis-only chain",
+      "recovery": "Replay against a synced stagenet node."
+    },
+    {
+      "method": "/get_transactions, /send_raw_transaction",
+      "observed": "no non-coinbase transactions or mempool exist on the offline genesis-only chain",
+      "recovery": "Mainnet transaction fixtures already exist in crates/core/fixtures/mainnet (txs-*.json); capture broadcast samples from a synced stagenet node when available."
+    }
+  ]
+}

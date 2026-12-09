@@ -1,0 +1,65 @@
+# Disk alerts on every node; nightly LMDB backup on the backup host only
+# (plan §4: node-a, fast rebuild — the chain itself is public).
+- name: Monitoring script directory
+  ansible.builtin.file:
+    path: /usr/local/lib/mnr-monitoring
+    state: directory
+    mode: "0755"
+
+- name: Disk alert script (templated — threshold from group_vars)
+  ansible.builtin.template:
+    src: disk-alert.sh.j2
+    dest: /usr/local/lib/mnr-monitoring/disk-alert.sh
+    mode: "0755"
+
+- name: Disk alert systemd units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/mnr-disk-alert.{{ item | regex_replace('\\.j2$', '') }}"
+    mode: "0644"
+  loop: [disk-alert.service, disk-alert.timer]
+
+- name: Enable disk alert timer
+  ansible.builtin.systemd:
+    name: mnr-disk-alert.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: monero-blockchain-export linked into PATH (for the backup job)
+  ansible.builtin.file:
+    src: "/var/lib/monero/monero-x86_64-linux-gnu-{{ monero_version }}/monero-blockchain-export"
+    dest: /usr/local/bin/monero-blockchain-export
+    state: link
+  when: monero_backup_enabled | default(false)
+
+- name: Backup directory
+  ansible.builtin.file:
+    path: "{{ monero_backup_dir }}"
+    state: directory
+    owner: root
+    mode: "0750"
+  when: monero_backup_enabled | default(false)
+
+- name: LMDB backup script (templated — dir and retention from group_vars)
+  ansible.builtin.template:
+    src: lmdb-backup.sh.j2
+    dest: /usr/local/lib/mnr-monitoring/lmdb-backup.sh
+    mode: "0755"
+  when: monero_backup_enabled | default(false)
+
+- name: LMDB backup systemd units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/mnr-lmdb-backup.{{ item | regex_replace('\\.j2$', '') }}"
+    mode: "0644"
+  loop: [lmdb-backup.service, lmdb-backup.timer]
+  when: monero_backup_enabled | default(false)
+
+- name: Enable LMDB backup timer
+  ansible.builtin.systemd:
+    name: mnr-lmdb-backup.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: monero_backup_enabled | default(false)

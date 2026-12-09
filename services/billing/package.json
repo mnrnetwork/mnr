@@ -1,0 +1,19 @@
+{
+  "name": "mnr-billing",
+  "version": "0.1.0",
+  "private": true,
+  "description": "mnr Stage 1 billing/provisioning service (plan §5): invoice API, view-only wallet-rpc adapter, XMR402 payment rail, tenant provisioning client",
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.7.0",
+    "vitest": "^4.1.12"
+  }
+}

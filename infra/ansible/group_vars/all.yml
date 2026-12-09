@@ -1,0 +1,54 @@
+# mnr Stage 1 — node infrastructure group vars (docs/stage1-gateway-development-plan.md §4).
+# Pinned version, checksum and GPG fingerprint verified 2026-12-09 against
+# https://www.getmonero.org/downloads/hashes.txt and the binaryFate key
+# (/utils/gpg_keys/binaryfate.asc, fingerprint 81AC591FE9C4B65C5806AFC3F0AF4D462A0BDF92).
+# Bump all four together when upstream ships a new release.
+monero_version: v0.18.5.5
+monero_download_base: "https://downloads.getmonero.org/cli"
+monero_archive: "monero-linux-x64-{{ monero_version }}.tar.bz2"
+monero_sha256: "143522112e46ff2a878e96986302da732fa51a34411e4a3a75e75c3775f82978"
+monero_gpg_fingerprint: "81AC591FE9C4B65C5806AFC3F0AF4D462A0BDF92"
+monero_gpg_key_url: "https://raw.githubusercontent.com/monero-project/monero/master/utils/gpg_keys/binaryfate.asc"
+
+# monerod runtime (plan §4 flags line). RPC is loopback-only; the only way in
+# is cloudflared + node-agent behind Cloudflare Access.
+monero_rpc_port: 18081
+monero_p2p_port: 18080
+monero_flags_extra: >-
+  --restricted-rpc
+  --rpc-bind-ip 127.0.0.1
+  --rpc-bind-port {{ monero_rpc_port }}
+  --confirm-external-bind=0
+  --rpc-ssl disabled
+  --out-peers 32
+  --in-peers 64
+  --db-sync-mode safe
+  --max-concurrency 4
+  --log-level 0
+  --enable-dns-blocklist
+  --data-dir /var/lib/monero/.bitmonero
+
+# node-c only (inventory group var): --prune-blockchain. Default false.
+monero_prune: false
+
+# cloudflared: pinned GitHub release (sha256 of cloudflared-linux-amd64
+# computed 2026-12-09). Config routes /healthz to node-agent and every other
+# path (POST /json_rpc + legacy .bin wire paths) to monerod RPC on
+# monero_rpc_port, both behind Cloudflare Access service-token policies.
+cloudflared_version: 2026.12.0
+cloudflared_sha256: "55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef"
+# Per-host (inventory, ideally vault): tunnel ID, tunnel credentials file contents.
+# cloudflared_tunnel: <uuid>
+# vault_cloudflared_service_token: ...
+
+# node-agent (services/node-agent/healthz.py) — loopback only; cloudflared fronts it.
+node_agent_bind: 127.0.0.1
+node_agent_port: 18082
+
+# Disk alert thresholds (percent full) and backup knobs.
+disk_alert_threshold_pct: 85
+monero_backup_dir: /var/backups/monero
+monero_backup_retention: 7
+# node-a only (inventory group var): rsync source for fast initial sync of
+# new nodes from a verified LMDB snapshot over WireGuard.
+# monero_rsync_source: "node-a:/var/lib/monero/.bitmonero"

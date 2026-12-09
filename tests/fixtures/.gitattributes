@@ -1,0 +1,2 @@
+# Fixtures are verbatim RPC responses: never normalise line endings.
+* -text

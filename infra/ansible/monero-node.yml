@@ -1,0 +1,36 @@
+# mnr — Stage 1 Monero node provisioning (docs/stage1-gateway-development-plan.md §4).
+#
+#   ansible-playbook -i internal/infra/ansible/inventory.yml monero-node.yml
+#
+# 3 nodes (node-a/b full, node-c pruned) on 3 providers/ASNs. Syntax-check
+# only is safe (no SSH):  ansible-playbook -i inventory.example.yml --syntax-check monero-node.yml
+- name: OS hardening on every node
+  hosts: monero_node
+  become: true
+  roles:
+    - hardening
+
+- name: monerod — pinned, GPG-verified, restricted loopback RPC
+  hosts: monero_node
+  become: true
+  roles:
+    - monerod
+
+- name: cloudflared tunnel — /healthz to node-agent, RPC to monerod (the only
+        public ingress, both behind Cloudflare Access)
+  hosts: monero_node
+  become: true
+  roles:
+    - cloudflared
+
+- name: node-agent /healthz for the prober
+  hosts: monero_node
+  become: true
+  roles:
+    - node_agent
+
+- name: Disk alerts + nightly LMDB backup (node-a)
+  hosts: monero_node
+  become: true
+  roles:
+    - monitoring

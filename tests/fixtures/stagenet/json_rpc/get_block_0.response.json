@@ -1,0 +1,37 @@
+{
+  "id": "0",
+  "jsonrpc": "2.0",
+  "result": {
+    "blob": "010000000000000000000000000000000000000000000000000000000000000000000012270000013c01ff0001ffffffffffff0302df5d56da0c7d643ddd1ce61901c7bdc5fb1738bfe39fbe69c28a3a7032729c0f2101168d0c4ca86fb55a4cf6a36d31431be1c53a3bd7411bb24e8832410289fa6f3b00",
+    "block_header": {
+      "block_size": 80,
+      "block_weight": 80,
+      "cumulative_difficulty": 1,
+      "cumulative_difficulty_top64": 0,
+      "depth": 0,
+      "difficulty": 1,
+      "difficulty_top64": 0,
+      "hash": "76ee3cc98646292206cd3e86f74d88b4dcc1d937088645e9b0cbca84b7ce74eb",
+      "height": 0,
+      "long_term_weight": 80,
+      "major_version": 1,
+      "miner_tx_hash": "c099809301da6ad2fde11969b0e9cb291fc698f8dc678cef00506e7baf561de4",
+      "minor_version": 0,
+      "nonce": 10002,
+      "num_txes": 0,
+      "orphan_status": false,
+      "pow_hash": "",
+      "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "reward": 17592186044415,
+      "timestamp": 0,
+      "wide_cumulative_difficulty": "0x1",
+      "wide_difficulty": "0x1"
+    },
+    "credits": 0,
+    "json": "{\n  \"major_version\": 1, \n  \"minor_version\": 0, \n  \"timestamp\": 0, \n  \"prev_id\": \"0000000000000000000000000000000000000000000000000000000000000000\", \n  \"nonce\": 10002, \n  \"miner_tx\": {\n    \"version\": 1, \n    \"unlock_time\": 60, \n    \"vin\": [ {\n        \"gen\": {\n          \"height\": 0\n        }\n      }\n    ], \n    \"vout\": [ {\n        \"amount\": 17592186044415, \n        \"target\": {\n          \"key\": \"df5d56da0c7d643ddd1ce61901c7bdc5fb1738bfe39fbe69c28a3a7032729c0f\"\n        }\n      }\n    ], \n    \"extra\": [ 1, 22, 141, 12, 76, 168, 111, 181, 90, 76, 246, 163, 109, 49, 67, 27, 225, 197, 58, 59, 215, 65, 27, 178, 78, 136, 50, 65, 2, 137, 250, 111, 59\n    ], \n    \"signatures\": [ ]\n  }, \n  \"tx_hashes\": [ ]\n}",
+    "miner_tx_hash": "c099809301da6ad2fde11969b0e9cb291fc698f8dc678cef00506e7baf561de4",
+    "status": "OK",
+    "top_hash": "",
+    "untrusted": false
+  }
+}

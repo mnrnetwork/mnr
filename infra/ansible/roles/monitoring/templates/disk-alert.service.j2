@@ -1,0 +1,10 @@
+# {{ ansible_managed }}
+[Unit]
+Description=mnr disk alert (plan §4)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/mnr-monitoring/disk-alert.sh
+
+[Install]
+WantedBy=multi-user.target

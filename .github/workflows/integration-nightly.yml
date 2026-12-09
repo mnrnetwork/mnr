@@ -1,0 +1,262 @@
+# Stage 1 nightly integration — 3 stagenet monerod nodes + the Hono Worker
+# under miniflare (plan §4, §8).
+#
+# Live path:    docker compose 3× monerod --stagenet --restricted-rpc
+#               (node-a + node-b full, node-c pruned) behind socat tunnel
+#               stand-ins, then `wrangler dev --local` pointed at the tunnel
+#               ports, then tests/integration/smoke.py (MNR_MODE=live).
+#
+# Fixture path: stagenet sync from scratch is not guaranteed to complete in
+#               the nightly budget (and a nightly stagenet chain can be
+#               reorged or empty). Recorded-fixture mode (fixture-node.mjs +
+#               the same smoke suite in MNR_MODE=fixture) is reachable ONLY
+#               via an explicit workflow_dispatch with force_fixtures=true.
+#               A SCHEDULED run whose mesh never came up (live=0) FAILS the
+#               job at the live gate instead of exiting green into fixtures:
+#               the nightly must not stay pass forever without ever running.
+#
+# All node traffic stays on the runner (127.0.0.1 tunnel/direct ports); no
+# public node is contacted.
+name: integration-nightly
+
+on:
+  schedule:
+    # 03:17 UTC nightly — off the hour so it queues fast on shared runners.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      force_fixtures:
+        description: "Skip the live mesh and run the recorded-fixture path"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: integration-nightly
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  MNR_COMPOSE_FILE: tests/docker/docker-compose.stagenet.yml
+  MNR_CHAOS_PROJECT: mnr-stagenet-ci
+  # Run-dir paths are ABSOLUTE: start-worker.sh / kv-put.sh / start-fixtures.sh
+  # `cd "$MNR_ROOT/apps/edge"` before writing the log, pidfile and wrangler
+  # state, so a relative value here used to resolve inside apps/edge and the
+  # collect-logs step then found no worker.log (fact #2637 / #3213 R5).
+  MNR_RUN_DIR: ${{ github.workspace }}/tests/.run
+  MNR_GATEWAY: http://127.0.0.1:8787
+  MNR_PERSIST: ${{ github.workspace }}/tests/.run/wrangler-state
+  MNR_WORKER_PIDFILE: ${{ github.workspace }}/tests/.run/worker.pid
+  MNR_WORKER_LOG: ${{ github.workspace }}/tests/.run/worker.log
+  MNR_FIXTURE_LOG: ${{ github.workspace }}/tests/.run/fixture-headers.jsonl
+
+jobs:
+  stagenet:
+    name: stagenet mesh + gateway smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/edge/package-lock.json
+
+      - name: show docker/compose versions
+        run: docker compose version
+
+      # Image is pinned in the compose file (monero/monero:0.18.5.5, the tag
+      # for infra/ansible's v0.18.5.5 pin). `up` pulls it if absent.
+      - name: bring up the 3-node stagenet mesh
+        run: docker compose -f "$MNR_COMPOSE_FILE" -p "$MNR_CHAOS_PROJECT" up -d --wait --wait-timeout 900
+
+      - name: wait for RPC + decide live vs fixtures
+        id: sync
+        run: |
+          chmod +x tests/integration/*.sh
+          tests/integration/wait-for-nodes.sh \
+            --timeout 1500 \
+            --allow-unsynced \
+            --github-output "$GITHUB_OUTPUT"
+
+      # Fail-closed live gating: surface the wait-for-nodes decision where a
+      # human sees it, then fail a scheduled run that never reached the live
+      # leg instead of falling through to the fixture PASS path.
+      - name: live gate — fail closed when the mesh never came up
+        env:
+          LIVE: ${{ steps.sync.outputs.live }}
+          MIN_HEIGHT: ${{ steps.sync.outputs.min_height }}
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_FIXTURES: ${{ github.event_name == 'workflow_dispatch' && inputs.force_fixtures }}
+        run: |
+          {
+            echo "### wait-for-nodes decision"
+            echo ""
+            echo "- event: ${EVENT_NAME}"
+            echo "- live: ${LIVE}"
+            echo "- min_height: ${MIN_HEIGHT}"
+            echo "- force_fixtures: ${FORCE_FIXTURES}"
+          } >>"$GITHUB_STEP_SUMMARY"
+          if [ "$LIVE" = "1" ]; then
+            echo "live=1 — live stagenet path proceeds"
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$FORCE_FIXTURES" = "true" ]; then
+            echo "::notice::force_fixtures=true — recorded-fixture path intentionally selected (live=${LIVE}, min_height=${MIN_HEIGHT})"
+            exit 0
+          fi
+          echo "::error title=nightly live leg did not execute::nightly live stagenet leg did not execute: live=0 — stagenet not synced or compose unavailable (min_height=${MIN_HEIGHT}, event=${EVENT_NAME}, force_fixtures=${FORCE_FIXTURES})"
+          echo "nightly live stagenet leg did not execute: live=0 — stagenet not synced or compose unavailable (min_height=${MIN_HEIGHT}, event=${EVENT_NAME}, force_fixtures=${FORCE_FIXTURES})"
+          exit 1
+
+      - name: install worker deps
+        working-directory: apps/edge
+        run: npm ci --no-audit --no-fund
+
+      # ── Live path ────────────────────────────────────────────────────────
+      - name: seed test tenant + health snapshot
+        if: ${{ steps.sync.outputs.live == '1' && !(github.event_name == 'workflow_dispatch' && inputs.force_fixtures) }}
+        run: |
+          tests/integration/seed-token.sh
+          tests/integration/seed-snapshot.sh --keep-epoch
+
+      # Live path: no MNR_NODE_*_URL override — _common.sh defaults point at the
+      # compose socat tunnel ports 18091-18093, which stay untouched by the
+      # fixture fallback's move to 18481-18483.
+      - name: start worker (miniflare, tunnel ports)
+        if: ${{ steps.sync.outputs.live == '1' && !(github.event_name == 'workflow_dispatch' && inputs.force_fixtures) }}
+        run: tests/integration/start-worker.sh
+
+      - name: run live integration smoke suite
+        if: ${{ steps.sync.outputs.live == '1' && !(github.event_name == 'workflow_dispatch' && inputs.force_fixtures) }}
+        env:
+          MNR_MODE: live
+        run: python3 tests/integration/smoke.py
+
+      # ── Recorded-fixture fallback ───────────────────────────────────────
+      - name: start recorded-fixture nodes
+        if: ${{ steps.sync.outputs.live != '1' || (github.event_name == 'workflow_dispatch' && inputs.force_fixtures) }}
+        run: |
+          echo "::notice::stagenet mesh unusable (live=${{ steps.sync.outputs.live }}); running recorded-fixture path"
+          tests/integration/start-fixtures.sh
+
+      - name: seed test tenant + snapshot from fixtures
+        if: ${{ steps.sync.outputs.live != '1' || (github.event_name == 'workflow_dispatch' && inputs.force_fixtures) }}
+        env:
+          MNR_NODE_A_URL: http://127.0.0.1:18481
+          MNR_NODE_B_URL: http://127.0.0.1:18482
+          MNR_NODE_C_URL: http://127.0.0.1:18483
+        run: |
+          tests/integration/seed-token.sh
+          tests/integration/seed-snapshot.sh --keep-epoch
+
+      - name: start worker against fixture nodes
+        if: ${{ steps.sync.outputs.live != '1' || (github.event_name == 'workflow_dispatch' && inputs.force_fixtures) }}
+        env:
+          MNR_NODE_A_URL: http://127.0.0.1:18481
+          MNR_NODE_B_URL: http://127.0.0.1:18482
+          MNR_NODE_C_URL: http://127.0.0.1:18483
+        run: tests/integration/start-worker.sh
+
+      - name: run recorded-fixture smoke suite
+        if: ${{ steps.sync.outputs.live != '1' || (github.event_name == 'workflow_dispatch' && inputs.force_fixtures) }}
+        env:
+          MNR_MODE: fixture
+          MNR_NODE_A_URL: http://127.0.0.1:18481
+          MNR_NODE_B_URL: http://127.0.0.1:18482
+          MNR_NODE_C_URL: http://127.0.0.1:18483
+        run: |
+          # Open the header-allow-list observation window HERE. In the
+          # fixture branch the seeding step runs *after* start-fixtures.sh
+          # cleared $MNR_FIXTURE_LOG, and seed_snapshot.py probes all three
+          # fixtures itself with urllib (GET /get_info + POST /json_rpc), so
+          # those probes are recorded by the fixtures with UA Python-urllib
+          # and fail smoke.py's 'header-allowlist-observed' UA check even
+          # though the Worker leaks nothing (finding #3638, leaked=[]).
+          # Truncating immediately before smoke.py — after seeding and after
+          # the Worker boot probes — leaves the window containing only
+          # Worker-forwarded traffic; the assertion itself is unchanged.
+          : >"${MNR_FIXTURE_LOG:?MNR_FIXTURE_LOG unset}"
+          python3 tests/integration/smoke.py
+
+      # ── Chaos suite (plan §8 chaos leg) ─────────────────────────────────
+      # success() — NOT always(): the suite only runs when the compose mesh,
+      # seed-token and seed-snapshot legs all succeeded. It runs before
+      # 'stop worker' so the harness is still up. Docker-guarded scenarios
+      # whose precondition is absent exit 77/78 and run-all.sh's classify_rc
+      # counts them as SKIP; the job fails only on a real FAIL (K>0).
+      # MNR_RUN_DIR/MNR_PERSIST/MNR_WORKER_LOG/MNR_WORKER_PIDFILE are already
+      # absolute via the job env block above; MNR_NODE_*_URL mirrors the
+      # live (tunnel 18091-18093) vs fixture (18481-18483) selection the
+      # earlier steps made.
+      - name: Chaos suite
+        if: success()
+        env:
+          MNR_NODE_A_URL: ${{ steps.sync.outputs.live == '1' && !(github.event_name == 'workflow_dispatch' && inputs.force_fixtures) && 'http://127.0.0.1:18091' || 'http://127.0.0.1:18481' }}
+          MNR_NODE_B_URL: ${{ steps.sync.outputs.live == '1' && !(github.event_name == 'workflow_dispatch' && inputs.force_fixtures) && 'http://127.0.0.1:18092' || 'http://127.0.0.1:18482' }}
+          MNR_NODE_C_URL: ${{ steps.sync.outputs.live == '1' && !(github.event_name == 'workflow_dispatch' && inputs.force_fixtures) && 'http://127.0.0.1:18093' || 'http://127.0.0.1:18483' }}
+        run: bash tests/chaos/run-all.sh
+
+      # Runs in BOTH modes (deps are installed unconditionally above): a
+      # nightly live run must also execute the vitest unit suite.
+      - name: unit suite on recorded monerod fixtures
+        working-directory: apps/edge
+        run: npm test
+
+      - name: stop worker and fixture nodes
+        if: always()
+        run: |
+          if [ -x tests/integration/stop-worker.sh ]; then
+            tests/integration/stop-worker.sh || true
+          fi
+          pkill -f 'wrangler dev' 2>/dev/null || true
+          for pf in "$MNR_RUN_DIR"/fixture-*.pid; do
+            [ -f "$pf" ] || continue
+            kill "$(cat "$pf")" 2>/dev/null || true
+            rm -f "$pf"
+          done
+          pkill -f 'fixture-node.mjs' 2>/dev/null || true
+
+      - name: collect logs
+        if: always()
+        run: |
+          mkdir -p artifacts
+          docker compose -f "$MNR_COMPOSE_FILE" -p "$MNR_CHAOS_PROJECT" logs --no-color \
+            > artifacts/stagenet-compose.log 2>&1 || true
+          # Same absolute path start-worker.sh / start-fixtures.sh write to
+          # (env block above is absolute; normalise anyway so this step never
+          # depends on the step's cwd) — that is what makes artifacts/worker.log
+          # and artifacts/fixture-headers.jsonl actually land in the artifact.
+          normalise_path() {
+            case "$1" in /*) printf '%s' "$1" ;; *) printf '%s' "$GITHUB_WORKSPACE/$1" ;; esac
+          }
+          worker_log="$(normalise_path "$MNR_WORKER_LOG")"
+          fixture_log="$(normalise_path "$MNR_FIXTURE_LOG")"
+          if [ -f "$worker_log" ]; then cp "$worker_log" artifacts/worker.log; else
+            echo "::warning::no worker log at $worker_log (worker never started or wrote elsewhere)"
+          fi
+          if [ -f "$fixture_log" ]; then cp "$fixture_log" artifacts/fixture-headers.jsonl; fi
+
+      - name: upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-nightly-${{ github.run_id }}
+          # artifacts/ unchanged; plus the chaos helper logs run-all.sh's
+          # scenarios write under $MNR_RUN_DIR (job env: tests/.run).
+          path: |
+            artifacts/
+            tests/.run/helper-*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: tear down mesh
+        if: always()
+        run: docker compose -f "$MNR_COMPOSE_FILE" -p "$MNR_CHAOS_PROJECT" down -v --remove-orphans

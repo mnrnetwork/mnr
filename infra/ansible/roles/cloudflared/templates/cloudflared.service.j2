@@ -1,0 +1,18 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Cloudflare Tunnel (mnr node ingress)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/cloudflared run --config /etc/cloudflared/config.yml --no-autoupdate
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/etc/cloudflared
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

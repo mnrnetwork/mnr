@@ -1,0 +1,142 @@
+{
+  "_provenance": "Generated 2026-12-09 offline by a python3 script that simulates the documented token-bucket formula (below) \u2014 no value hand-copied from the TypeScript implementation. The sharded case names QUOTA_FLUSH_BATCH=100 as the count-driven flush boundary with shard_count = ceil(burst_rps / 100) = 5 for burst_rps=500.",
+  "_formula": "capacity = 2 x burst_rps; the bucket starts full at the first step timestamp; continuous refill at burst_rps tokens/s (tokens = min(capacity, tokens + dt_ms/1000 * burst_rps)); tryConsume fails when tokens < 1 and otherwise decrements by exactly 1. expected_remaining is rounded to 6 decimals; final_drain.expected_drained = floor(expected_remaining) is the number of requests still grantable at the final timestamp.",
+  "scenarios": [
+    {
+      "name": "burst-drain-refill",
+      "burst_rps": 50,
+      "capacity": 100,
+      "sharded": false,
+      "steps": [
+        {
+          "t_ms": 0,
+          "requested": 100,
+          "expected_granted": 100,
+          "expected_remaining": 0.0
+        },
+        {
+          "t_ms": 0,
+          "requested": 5,
+          "expected_granted": 0,
+          "expected_remaining": 0.0
+        },
+        {
+          "t_ms": 1000,
+          "requested": 50,
+          "expected_granted": 50,
+          "expected_remaining": 0.0
+        },
+        {
+          "t_ms": 1060,
+          "requested": 1,
+          "expected_granted": 1,
+          "expected_remaining": 2.0
+        }
+      ],
+      "final_drain": {
+        "expected_drained": 2
+      }
+    },
+    {
+      "name": "partial-token-refill",
+      "burst_rps": 25,
+      "capacity": 50,
+      "sharded": false,
+      "steps": [
+        {
+          "t_ms": 0,
+          "requested": 50,
+          "expected_granted": 50,
+          "expected_remaining": 0.0
+        },
+        {
+          "t_ms": 2000,
+          "requested": 50,
+          "expected_granted": 50,
+          "expected_remaining": 0.0
+        },
+        {
+          "t_ms": 2200,
+          "requested": 2,
+          "expected_granted": 2,
+          "expected_remaining": 3.0
+        },
+        {
+          "t_ms": 2220,
+          "requested": 1,
+          "expected_granted": 1,
+          "expected_remaining": 2.5
+        }
+      ],
+      "final_drain": {
+        "expected_drained": 2
+      }
+    },
+    {
+      "name": "capacity-cap",
+      "burst_rps": 200,
+      "capacity": 400,
+      "sharded": false,
+      "steps": [
+        {
+          "t_ms": 0,
+          "requested": 400,
+          "expected_granted": 400,
+          "expected_remaining": 0.0
+        },
+        {
+          "t_ms": 30000,
+          "requested": 500,
+          "expected_granted": 400,
+          "expected_remaining": 0.0
+        },
+        {
+          "t_ms": 30050,
+          "requested": 10,
+          "expected_granted": 10,
+          "expected_remaining": 0.0
+        },
+        {
+          "t_ms": 30051,
+          "requested": 1,
+          "expected_granted": 0,
+          "expected_remaining": 0.2
+        }
+      ],
+      "final_drain": {
+        "expected_drained": 0
+      }
+    },
+    {
+      "name": "sharded-quota-flush-boundary",
+      "burst_rps": 500,
+      "capacity": 1000,
+      "sharded": true,
+      "steps": [
+        {
+          "t_ms": 0,
+          "requested": 100,
+          "expected_granted": 100,
+          "expected_remaining": 900.0
+        },
+        {
+          "t_ms": 1000,
+          "requested": 500,
+          "expected_granted": 500,
+          "expected_remaining": 500.0
+        },
+        {
+          "t_ms": 1500,
+          "requested": 100,
+          "expected_granted": 100,
+          "expected_remaining": 650.0
+        }
+      ],
+      "final_drain": {
+        "expected_drained": 650
+      },
+      "quota_flush_batch": 100,
+      "shard_count": 5
+    }
+  ]
+}

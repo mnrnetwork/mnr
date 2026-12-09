@@ -1,0 +1,137 @@
+/**
+ * `broadcast.ts` — send_raw_transaction fan-out (plan §3.3 BROADCAST).
+ *
+ * Fan out to ALL healthy nodes in parallel (5 s each, 6 s overall budget);
+ * success if ≥1 node returns `status: OK`; response carries
+ * `Mnr-Relayed: k/n`. If all reject, return the first node's error verbatim
+ * (first = best-ranked). No retries — tx is idempotent on-chain.
+ */
+
+import { fetchNode, jsonResponse, nodeHeaders } from './dispatch';
+import type { VerifyState } from './dispatch';
+import type { Env, HealthSnapshot, NodeHealth } from './types';
+import { rankNodes } from './dispatch';
+
+const PER_NODE_TIMEOUT_MS = 5000;
+
+/**
+ * Verification state for a broadcast (audit gap G2, replaces the hard-coded
+ * 'none'): a send_raw_transaction body carries no block reference to
+ * compare, so the state reflects the accepting nodes' prober-side
+ * `on_quorum_tip` flags — 'ok' when every node that accepted the tx was on
+ * the quorum tip, 'mismatch' when an off-tip node accepted it, 'none' when
+ * nothing was accepted or the snapshot has no usable quorum tip.
+ */
+function broadcastVerifyState(snapshot: HealthSnapshot | null, okNodes: NodeHealth[]): VerifyState {
+  if (okNodes.length === 0) return 'none';
+  if (
+    !snapshot ||
+    snapshot.degraded ||
+    snapshot.quorum_tip === null ||
+    typeof snapshot.quorum_tip_hash !== 'string' ||
+    snapshot.quorum_tip_hash.length === 0
+  ) {
+    return 'none';
+  }
+  return okNodes.every((n) => n.on_quorum_tip) ? 'ok' : 'mismatch';
+}
+
+interface MoneroSendResult {
+  status?: string;
+  // other fields (double-spend, fee, etc.) pass through untouched
+  [k: string]: unknown;
+}
+
+export interface BroadcastOutcome {
+  response: Response;
+  relayed: number;
+  total: number;
+}
+
+export async function broadcastRawTransaction(
+  env: Env,
+  snapshot: HealthSnapshot | null,
+  body: unknown,
+  fallbackNodesList: NodeHealth[],
+  /** Legacy path the tx write is posted to (monerod serves it there). */
+  wirePath = '/send_raw_transaction',
+): Promise<BroadcastOutcome> {
+  const ranked = rankNodes(snapshot, false);
+  const targets = ranked.length > 0 ? ranked : fallbackNodesList;
+  if (targets.length === 0) {
+    return {
+      response: jsonResponse(503, {
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'no healthy nodes' },
+      }),
+      relayed: 0,
+      total: 0,
+    };
+  }
+  const headers = nodeHeaders(env, 'application/json');
+  const results = await Promise.allSettled(
+    targets.map((node) =>
+      fetchNode(
+        node,
+        wirePath,
+        { method: 'POST', body: JSON.stringify(body), headers },
+        PER_NODE_TIMEOUT_MS,
+        headers,
+      ),
+    ),
+  );
+
+  const okNodes: NodeHealth[] = [];
+  let firstResult: MoneroSendResult | undefined;
+  let firstError: Response | undefined;
+  for (let i = 0; i < targets.length; i++) {
+    const r = results[i];
+    if (r.status !== 'fulfilled' || r.value === null) {
+      firstError ??= jsonResponse(502, {
+        jsonrpc: '2.0',
+        error: { code: -32603, message: 'upstream error' },
+      });
+      continue;
+    }
+    const res = r.value;
+    let parsed: unknown;
+    try {
+      parsed = await res.clone().json();
+    } catch {
+      parsed = undefined;
+    }
+    const rpcResult = (parsed as { result?: MoneroSendResult } | undefined)?.result;
+    if (res.ok && rpcResult?.status === 'OK') {
+      okNodes.push(targets[i]);
+      firstResult ??= rpcResult;
+    } else {
+      firstResult ??= rpcResult;
+      firstError ??= res;
+    }
+  }
+
+  if (okNodes.length > 0 && firstResult) {
+    // success: ≥1 node accepted; body is that node's result, verbatim
+    const res = jsonResponse(200, { jsonrpc: '2.0', result: firstResult }, {
+      'mnr-relayed': `${okNodes.length}/${targets.length}`,
+      'mnr-upstream': okNodes[0].id,
+      'mnr-verify': broadcastVerifyState(snapshot, okNodes),
+    });
+    return { response: res, relayed: okNodes.length, total: targets.length };
+  }
+  // all rejected → first node's error verbatim
+  const base =
+    firstError ??
+    jsonResponse(502, {
+      jsonrpc: '2.0',
+      error: { code: -32603, message: 'upstream error' },
+    });
+  const headersOut = new Headers(base.headers);
+  headersOut.set('mnr-relayed', `0/${targets.length}`);
+  headersOut.set('mnr-verify', broadcastVerifyState(snapshot, []));
+  return {
+    response: new Response(base.body, { status: base.status, headers: headersOut }),
+    relayed: 0,
+    total: targets.length,
+  };
+}
