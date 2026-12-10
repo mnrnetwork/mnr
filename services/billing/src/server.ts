@@ -1,0 +1,154 @@
+import { randomBytes } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { pathToFileURL } from "node:url";
+import { FreeTierThrottle, serve } from "./api.ts";
+import { createEdgeProvisioner } from "./edge-client.ts";
+import { InvoiceService } from "./invoices.ts";
+import { FixedPriceFeed, MultiSourcePriceFeed, type PriceFeed } from "./pricing.ts";
+import { SqliteBillingStore } from "./store.ts";
+import { loadOrCreateSecret } from "./util.ts";
+import { HttpWalletRpc } from "./wallet.ts";
+
+/**
+ * Runnable billing-api + wallet-watcher daemon entrypoint (plan §5).
+ *
+ * Strictly zero console.* and zero request/token/IP logging: lifecycle
+ * notices go to stdout/stderr with bind address and aggregate status only.
+ */
+
+export interface BillingServerHandle {
+  port: number;
+  close(): Promise<void>;
+}
+
+function requireEnv(env: NodeJS.ProcessEnv, name: string): string {
+  const v = env[name]?.trim();
+  if (!v) throw new Error(`missing required environment variable: ${name}`);
+  return v;
+}
+
+function intEnv(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const raw = env[name];
+  if (!raw) return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
+export async function startBillingServer(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<BillingServerHandle> {
+  const bindHost = env.BILLING_BIND?.trim() || "127.0.0.1";
+  const bindPort = intEnv(env, "BILLING_PORT", 8090);
+  const dbPath = env.BILLING_DB_PATH?.trim() || "/var/lib/mnr-billing/billing.sqlite";
+  const secretPath = env.BILLING_SECRET_PATH?.trim() || "/var/lib/mnr-billing/token.secret";
+  const rpcBaseUrl = env.RPC_BASE_URL?.trim() || "https://rpc.mnr.network";
+
+  if (dbPath !== ":memory:") {
+    mkdirSync(dirname(dbPath), { recursive: true });
+  }
+  const store = new SqliteBillingStore(dbPath);
+  const derivationKey = loadOrCreateSecret(secretPath, () => new Uint8Array(randomBytes(32)));
+
+  const walletUrl = env.WALLET_RPC_URL?.trim() || "http://127.0.0.1:18083/json_rpc";
+  const walletUser = env.WALLET_RPC_USER?.trim() || "";
+  const walletPass = env.WALLET_RPC_PASS?.trim() || "";
+  const wallet = new HttpWalletRpc(walletUrl, walletUser, walletPass);
+
+  const provisioner = createEdgeProvisioner({
+    cfApiToken: requireEnv(env, "CF_API_TOKEN"),
+    cfAccountId: requireEnv(env, "CF_ACCOUNT_ID"),
+    cfKvNamespaceId: requireEnv(env, "CF_KV_NAMESPACE_ID"),
+    edgeInternalUrl: requireEnv(env, "EDGE_INTERNAL_URL"),
+    edgeServiceToken: requireEnv(env, "EDGE_SERVICE_TOKEN"),
+    rpcBaseUrl,
+  });
+
+  const now = () => Math.floor(Date.now() / 1000);
+  let priceFeed: PriceFeed;
+  let refreshPrice: (() => Promise<void>) | null = null;
+  if (env.FIXED_XMR_USD && Number(env.FIXED_XMR_USD) > 0) {
+    priceFeed = new FixedPriceFeed(Number(env.FIXED_XMR_USD));
+  } else {
+    const multi = new MultiSourcePriceFeed({ now });
+    priceFeed = multi;
+    refreshPrice = async () => {
+      await multi.refresh();
+    };
+    await multi.refresh();
+  }
+
+  const service = new InvoiceService({
+    store,
+    wallet,
+    provisioner,
+    priceFeed,
+    now,
+    secret: derivationKey,
+    rpcBaseUrl,
+  });
+
+  const freeThrottle = new FreeTierThrottle({
+    maxPerClientPerHour: intEnv(env, "FREE_MAX_PER_HOUR", 3),
+    maxGlobalPerDay: intEnv(env, "FREE_MAX_PER_DAY", 500),
+  });
+
+  const { server, port } = await serve(
+    { service, now, freeThrottle, rpcBaseUrl },
+    bindPort,
+    bindHost,
+  );
+
+  const watcherMs = Math.max(1000, intEnv(env, "WATCHER_INTERVAL_MS", 10_000));
+  const priceMs = Math.max(10_000, intEnv(env, "PRICE_INTERVAL_MS", 60_000));
+  let watcherBusy = false;
+
+  const watcherTimer = setInterval(() => {
+    if (watcherBusy) return;
+    watcherBusy = true;
+    void service.runWatcherPass().finally(() => {
+      watcherBusy = false;
+    });
+  }, watcherMs);
+
+  const priceTimer = refreshPrice
+    ? setInterval(() => {
+        void refreshPrice();
+      }, priceMs)
+    : null;
+
+  process.stdout.write(`mnr-billing listening on http://${bindHost}:${port}\n`);
+
+  let closed = false;
+  return {
+    port,
+    async close() {
+      if (closed) return;
+      closed = true;
+      clearInterval(watcherTimer);
+      if (priceTimer) clearInterval(priceTimer);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await wallet.close();
+      store.close();
+    },
+  };
+}
+
+const isMain =
+  typeof process.argv[1] === "string" &&
+  import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isMain) {
+  startBillingServer()
+    .then((handle) => {
+      const shutdown = () => {
+        void handle.close().finally(() => process.exit(0));
+      };
+      process.once("SIGTERM", shutdown);
+      process.once("SIGINT", shutdown);
+    })
+    .catch((err) => {
+      process.stderr.write(`mnr-billing startup failed: ${err instanceof Error ? err.message : String(err)}\n`);
+      process.exit(1);
+    });
+}

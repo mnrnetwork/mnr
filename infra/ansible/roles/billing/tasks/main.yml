@@ -1,0 +1,70 @@
+---
+- name: Ensure mnr-billing system group exists
+  ansible.builtin.group:
+    name: mnr-billing
+    system: true
+
+- name: Ensure mnr-billing system user exists
+  ansible.builtin.user:
+    name: mnr-billing
+    group: mnr-billing
+    system: true
+    shell: /usr/sbin/nologin
+    home: /var/lib/mnr-billing
+    create_home: false
+
+- name: Create billing state and config directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: mnr-billing
+    group: mnr-billing
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: /var/lib/mnr-billing, mode: "0700" }
+    - { path: /var/lib/mnr-billing/wallet, mode: "0700" }
+    - { path: /etc/mnr-billing, mode: "0700" }
+    - { path: /opt/mnr/services/billing, mode: "0755" }
+
+- name: Deploy billing environment file (secrets from vault)
+  ansible.builtin.template:
+    src: billing.env.j2
+    dest: /etc/mnr-billing/billing.env
+    owner: mnr-billing
+    group: mnr-billing
+    mode: "0600"
+  notify:
+    - Restart monero-wallet-rpc
+    - Restart mnr-billing
+
+- name: Deploy view-only monero-wallet-rpc systemd unit
+  ansible.builtin.template:
+    src: monero-wallet-rpc.service.j2
+    dest: /etc/systemd/system/monero-wallet-rpc.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart monero-wallet-rpc
+
+- name: Deploy mnr-billing API + watcher systemd unit
+  ansible.builtin.template:
+    src: mnr-billing.service.j2
+    dest: /etc/systemd/system/mnr-billing.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart mnr-billing
+
+- name: Enable and start billing services
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+  loop:
+    - monero-wallet-rpc
+    - mnr-billing

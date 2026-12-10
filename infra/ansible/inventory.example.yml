@@ -48,6 +48,12 @@ all:
               # slip): adds --prune-blockchain to monerod.
               monero_prune: true
               monero_backup_enabled: false
+    billing:
+      hosts:
+        billing-1:
+          ansible_host: 203.0.113.40         # isolated billing VPS (plan §5)
+          billing_port: 8090
+          billing_wallet_rpc_port: 18083
     # Fresh nodes brought up fast: rsync node-a's verified LMDB over
     # WireGuard instead of syncing from peers for days (plan §4).
     # monero_rsync_source: "node-a:/var/lib/monero/.bitmonero"

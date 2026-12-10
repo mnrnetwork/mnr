@@ -1,0 +1,10 @@
+# Copy to terraform.tfvars (gitignored) or pass via TF_VAR_* environment variables.
+cloudflare_api_token = "REPLACE_WITH_SCOPED_CF_API_TOKEN"
+account_id           = "REPLACE_WITH_CF_ACCOUNT_ID"
+zone_id              = "REPLACE_WITH_CF_ZONE_ID"
+domain               = "mnr.network"
+rpc_subdomain        = "rpc"
+internal_rpc_subdomain = "internal.rpc"
+nodes_internal_zone  = "nodes.mnr.network"
+worker_script_name   = "mnr-gateway-edge"
+r2_location          = "WEUR"

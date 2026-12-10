@@ -11,7 +11,7 @@ Wants=network-online.target
 [Service]
 User=monero
 Group=monero
-ExecStart=/usr/local/bin/monerod --non-interactive {{ monero_flags_extra }}{% if monero_prune %} --prune-blockchain{% endif %}
+ExecStart=/usr/local/bin/monerod --non-interactive {{ monero_flags_extra }}{% if monero_prune %} --prune-blockchain{% endif %}{% if monero_ban_list | default('') %} --ban-list {{ monero_ban_list }}{% endif %}
 
 Restart=always
 RestartSec=10

@@ -172,20 +172,66 @@ export function jsonRpcError(code: number, message: string, data?: unknown): {
   return { jsonrpc: '2.0', error: { code, message, ...(data === undefined ? {} : { data }) } };
 }
 
-/** Extract credentials: path token or Basic-auth password. */
+/** Parse a single parameter value from an HTTP Digest header (`k="v"` or `k=v`). */
+function digestParam(params: string, name: string): string | null {
+  const re = new RegExp(`(?:^|[,\\s])${name}\\s*=\\s*(?:"([^"]*)"|([^,\\s]+))`, 'i');
+  const m = re.exec(params);
+  if (!m) return null;
+  return (m[1] ?? m[2] ?? '').trim() || null;
+}
+
+/**
+ * Dual WWW-Authenticate challenges for 401 responses (matching Stage 0
+ * mnr-relay): Digest first for stock Monero wallets (`--daemon-login
+ * <token>:x`, which speak Digest only and pass the token in `username`),
+ * followed by Basic for curl/scripts/plan §3.1 clients.
+ */
+export function authChallengeHeaders(): Headers {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const nonce = [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const h = new Headers();
+  h.append(
+    'www-authenticate',
+    `Digest realm="mnr", qop="auth", algorithm=MD5, nonce="${nonce}", opaque="mnr"`,
+  );
+  h.append('www-authenticate', 'Basic realm="mnr"');
+  return h;
+}
+
+/**
+ * Extract credentials from path token, HTTP Basic (password OR username), or
+ * HTTP Digest (username — stock Monero wallets speak Digest only and carry
+ * the token in the username slot because Digest cannot verify against a
+ * stored hash).
+ */
 export function extractToken(url: URL, authorization: string | null): string | null {
   // path form: /v1/<token>/…
   const m = url.pathname.match(/^\/v1\/([^/]+)(?:\/|$)/);
   if (m && isToken(m[1])) return m[1];
-  // Basic-auth form: /v1/… with password = token
-  if (authorization?.startsWith('Basic ')) {
+  if (!authorization) return null;
+  const trimmed = authorization.trim();
+  // Basic-auth form: password = token (plan §3.1) or username = token (stock --daemon-login <tok>:x)
+  if (/^Basic\s+/i.test(trimmed)) {
     try {
-      const decoded = atob(authorization.slice(6));
-      const password = decoded.slice(decoded.indexOf(':') + 1);
-      if (isToken(password)) return password;
+      const decoded = atob(trimmed.replace(/^Basic\s+/i, '').trim());
+      const colon = decoded.indexOf(':');
+      if (colon >= 0) {
+        const user = decoded.slice(0, colon);
+        const password = decoded.slice(colon + 1);
+        if (isToken(password)) return password;
+        if (isToken(user)) return user;
+      } else if (isToken(decoded)) {
+        return decoded;
+      }
     } catch {
       /* malformed base64 → no token */
     }
+  }
+  // Digest-auth form: stock Monero wallets put the token in username="..."
+  if (/^Digest\s+/i.test(trimmed)) {
+    const rest = trimmed.replace(/^Digest\s+/i, '');
+    const username = digestParam(rest, 'username');
+    if (username && isToken(username)) return username;
   }
   return null;
 }

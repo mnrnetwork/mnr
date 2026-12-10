@@ -1,0 +1,14 @@
+---
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Restart monero-wallet-rpc
+  ansible.builtin.systemd:
+    name: monero-wallet-rpc
+    state: restarted
+
+- name: Restart mnr-billing
+  ansible.builtin.systemd:
+    name: mnr-billing
+    state: restarted

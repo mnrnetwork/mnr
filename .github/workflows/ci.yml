@@ -59,6 +59,8 @@ jobs:
       - run: pipx install ansible-core
       - run: ansible-galaxy collection install community.general
       - run: ansible-playbook -i deploy/inventory.example.yml deploy/site.yml --syntax-check
+      - run: ansible-playbook -i infra/ansible/inventory.example.yml infra/ansible/monero-node.yml --syntax-check
+      - run: ansible-playbook -i infra/ansible/inventory.example.yml infra/ansible/billing.yml --syntax-check
 
   # ── Stage 1 (apps/edge) — typecheck + unit/integration vitest per PR ────────
   edge-unit:

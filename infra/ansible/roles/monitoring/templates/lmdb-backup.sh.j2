@@ -13,4 +13,12 @@ monero-blockchain-export --db "$SRC" --disable-block-db \
   || logger -t mnr-backup -p daemon.err "monero-blockchain-export failed (see $DEST/export.log)"
 # Rotate: keep the newest $RET exports.
 ls -1t "$DEST"/chain-*.bin 2>/dev/null | tail -n +$((RET + 1)) | xargs -r rm -f
+{% if monero_backup_r2_bucket | default('') %}
+# Optional off-box upload to Cloudflare R2 (plan §4) when rclone is installed.
+if command -v rclone >/dev/null 2>&1; then
+  rclone copyto "$DEST/chain-$STAMP.bin" "r2:{{ monero_backup_r2_bucket }}/chain-$STAMP.bin" \
+    2>>"$DEST/export.log" \
+    || logger -t mnr-backup -p daemon.err "R2 upload failed for chain-$STAMP.bin"
+fi
+{% endif %}
 logger -t mnr-backup "LMDB export finished: chain-$STAMP.bin"

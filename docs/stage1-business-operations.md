@@ -103,14 +103,14 @@ The figures above and on the marketing site are the committed design. This table
 
 | Item | Published | Shipped in Stage 1 | Where |
 |---|---|---|---|
-| Free burst | 5 req/s nominal | 2 req/s (`DEFAULT_TIERS`) | `apps/edge/src/types.ts:31-36`; no `TIERS` override in `apps/edge/wrangler.toml` |
+| Free burst | 5 req/s nominal | 2 req/s (`DEFAULT_TIERS` + explicit `TIERS` in `wrangler.toml`) | `apps/edge/src/types.ts`, `apps/edge/wrangler.toml` (CI parity tested) |
 | Pro burst | 25 req/s nominal | 10 req/s | same |
 | Business / Sovereign burst | not named in the published tier table | business 50 req/s, sovereign 100 req/s | same |
-| Free allowance | 500k work units / month | 10,000 requests / day, request-counted (no WU) | `apps/edge/src/types.ts:32` |
-| Pro allowance | 10M work units / month | 500,000 requests / day, request-counted (no WU) | `apps/edge/src/types.ts:33` |
-| WU metering | 1 light request = 1 WU, 20 WU per MB of stream | Not implemented: no work-unit accounting in `apps/edge` or `services/billing` | grep `work.unit|work_unit|WU` over both trees is empty |
-| Stream concurrency | Free 1, Pro 3 concurrent sync streams | Not enforced: no per-tenant stream counter in the Worker | `apps/edge/src/index.ts` `dispatchStream` (no gate) |
-| Aggregate metrics | 90 d retention | Not collected: `ANALYTICS` binding unset | `apps/edge/src/metrics.ts`; `wrangler.toml:60` |
+| Free allowance | 500k work units / month | 10,000 requests / day, request-counted (no WU) | `apps/edge/src/types.ts`, `apps/edge/wrangler.toml` |
+| Pro allowance | 10M work units / month | 500,000 requests / day, request-counted (no WU) | `apps/edge/src/types.ts`, `apps/edge/wrangler.toml` |
+| WU metering | 1 light request = 1 WU, 20 WU per MB of stream | Stream bytes metered via `ANALYTICS` when bound; request-counted daily quota (no WU weighting) | `apps/edge/src/index.ts`, `apps/edge/src/metrics.ts` |
+| Stream concurrency | Free 1, Pro 3 concurrent sync streams | Enforced per isolate (`free: 1`, `pro: 3`, `business: 10`, `sovereign: 50`; 15 s idle timeout) | `apps/edge/src/index.ts` `activeStreams` / `dispatchStream` |
+| Aggregate metrics | 90 d retention | Wired in `metrics.ts` (counts + stream bytes); activates once optional `ANALYTICS` binding is enabled in `wrangler.toml` | `apps/edge/src/metrics.ts`; `wrangler.toml` |
 | Error samples | 1% sampled, 7 d | Not collected: no sampling code | `apps/edge/src` (no sampler) |
 | Availability measurement | 30 s / 3 regions / 3 calls, 3 s threshold | per-minute / 1 vantage, `/get_height` + `/healthz`, 8 s timeout + one 5 s retry, up+degraded+stale counted available | `mnr.network/src/status.ts` |
 | Service credits | automatic `valid_until` extension | Not implemented | `services/billing/src` (no credit logic) |

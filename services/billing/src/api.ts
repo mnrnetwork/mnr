@@ -1,19 +1,83 @@
+import { createHmac, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { InvoiceService, PriceUnavailableError, InvoiceRequestError } from "./invoices.ts";
-import { verifyReceipt, xmr402Challenge } from "./xmr402.ts";
-import { atomicToXmr } from "./xmr402.ts";
+import { verifyReceipt, xmr402Challenge, atomicToXmr } from "./xmr402.ts";
 
 /**
- * billing-api: the thin HTTP facade (plan §5). JSON everywhere,
+ * billing-api: the thin HTTP facade (plan §5). JSON on `/v1/*`, minimal
+ * self-contained HTML UI on `/`, health check on `/healthz`,
  * Cache-Control: no-store, errors are {"error": "<reason>"} with 400 bad
  * request, 404 unknown invoice/token, 429 too many requests, 503 no price
  * feed / no wallet. No request logging (Ops policy): nothing here logs
  * paths, tokens or client addresses.
  */
 
-interface Ctx {
+export interface FreeTierThrottleOptions {
+  /** Max free tokens minted per client hash per rolling hour (default 3). */
+  maxPerClientPerHour?: number;
+  /** Global daily ceiling across all clients (default 500). */
+  maxGlobalPerDay?: number;
+}
+
+/**
+ * Privacy-preserving Free-tier issuance throttle (Ops §3):
+ *  - Client key is HMAC-SHA256(ephemeral_process_key, remote_addr) truncated
+ *    to 16 hex chars, kept in memory only and rotated on restart.
+ *  - Enforces a per-client rolling 1 h cap AND a global 24 h ceiling.
+ */
+export class FreeTierThrottle {
+  private readonly hmacKey: Buffer;
+  private readonly maxPerHour: number;
+  private readonly maxGlobalPerDay: number;
+  private readonly perClient = new Map<string, number[]>();
+  private globalHits: number[] = [];
+
+  constructor(opts: FreeTierThrottleOptions = {}) {
+    this.hmacKey = randomBytes(32);
+    this.maxPerHour = opts.maxPerClientPerHour ?? 3;
+    this.maxGlobalPerDay = opts.maxGlobalPerDay ?? 500;
+  }
+
+  checkAndRecord(clientAddr: string, nowSecs: number): { allowed: true } | { allowed: false; retryAfterSecs: number } {
+    const dayCutoff = nowSecs - 86_400;
+    this.globalHits = this.globalHits.filter((t) => t > dayCutoff);
+    if (this.globalHits.length >= this.maxGlobalPerDay) {
+      const oldest = this.globalHits[0] ?? nowSecs;
+      return { allowed: false, retryAfterSecs: Math.max(60, oldest + 86_400 - nowSecs) };
+    }
+
+    const bucketKey = createHmac("sha256", this.hmacKey).update(clientAddr).digest("hex").slice(0, 16);
+    const hourCutoff = nowSecs - 3600;
+    const prev = (this.perClient.get(bucketKey) ?? []).filter((t) => t > hourCutoff);
+    if (prev.length >= this.maxPerHour) {
+      this.perClient.set(bucketKey, prev);
+      const oldest = prev[0] ?? nowSecs;
+      return { allowed: false, retryAfterSecs: Math.max(60, oldest + 3600 - nowSecs) };
+    }
+
+    prev.push(nowSecs);
+    this.perClient.set(bucketKey, prev);
+    this.globalHits.push(nowSecs);
+
+    // Opportunistic sweep to bound map size under high unique-client load.
+    if (this.perClient.size > 4096) {
+      for (const [k, stamps] of this.perClient) {
+        const fresh = stamps.filter((t) => t > hourCutoff);
+        if (fresh.length === 0) this.perClient.delete(k);
+        else this.perClient.set(k, fresh);
+      }
+    }
+    return { allowed: true };
+  }
+}
+
+export interface BillingApiCtx {
   service: InvoiceService;
   now: () => number;
+  /** Optional Free-tier throttle; defaults to 3/hour/client and 500/day global. */
+  freeThrottle?: FreeTierThrottle;
+  /** Public RPC base URL displayed on the minimal UI (default https://rpc.mnr.network). */
+  rpcBaseUrl?: string;
 }
 
 function send(res: ServerResponse, status: number, body: unknown, extraHeaders: Record<string, string> = {}): void {
@@ -26,7 +90,178 @@ function send(res: ServerResponse, status: number, body: unknown, extraHeaders: 
   res.end(json);
 }
 
-function invoiceView(ctx: Ctx, inv: NonNullable<ReturnType<Ctx["service"]["getInvoice"]>>) {
+function sendHtml(res: ServerResponse, html: string): void {
+  res.writeHead(200, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Content-Security-Policy":
+      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+  });
+  res.end(html);
+}
+
+function renderSelfServePage(rpcBaseUrl: string): string {
+  const safeBase = rpcBaseUrl.replace(/[<>"'&]/g, "");
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>mnr — get a daemon RPC token</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 15px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; background: #0c0d10; color: #e6e8ee; margin: 0; padding: 2rem 1rem; }
+  main { max-width: 720px; margin: 0 auto; }
+  h1, h2 { font-weight: 600; margin: 0 0 .75rem; }
+  h1 { font-size: 1.35rem; color: #ff6600; }
+  h2 { font-size: 1.05rem; margin-top: 2rem; border-bottom: 1px solid #232630; padding-bottom: .35rem; }
+  p, label { color: #b7bcc8; }
+  .card { background: #14161c; border: 1px solid #262a35; border-radius: 6px; padding: 1rem 1.2rem; margin: 1rem 0; }
+  button { background: #ff6600; color: #0c0d10; border: 0; border-radius: 4px; padding: .55rem 1rem; font: inherit; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  input, select { background: #0c0d10; color: #e6e8ee; border: 1px solid #303545; border-radius: 4px; padding: .45rem .6rem; font: inherit; }
+  .row { display: flex; gap: .75rem; flex-wrap: wrap; align-items: center; margin: .75rem 0; }
+  pre, code { background: #090a0d; border: 1px solid #222632; border-radius: 4px; padding: .6rem .8rem; overflow-x: auto; display: block; color: #f1f3f8; word-break: break-all; white-space: pre-wrap; }
+  .err { color: #ff6b6b; }
+  .ok { color: #6ee7b7; }
+  .muted { color: #8c93a4; font-size: .88rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>mnr — Monero RPC Gateway</h1>
+  <p>No accounts, no email, no KYC, no cookies. Your token is your only credential — save it once shown.</p>
+
+  <h2>Free Tier (instant)</h2>
+  <div class="card">
+    <p>10,000 requests/day · 2 req/s burst · 1 concurrent sync stream. No payment required.</p>
+    <button id="btn-free" type="button">Mint Free Token</button>
+    <div id="free-out"></div>
+  </div>
+
+  <h2>Pro Tier ($9/month, paid in XMR)</h2>
+  <div class="card">
+    <p>500,000 requests/day · 10 req/s burst · 3 concurrent sync streams · activates at 10 confirmations.</p>
+    <div class="row">
+      <label for="months">Months:</label>
+      <select id="months">
+        <option value="1">1 month ($9)</option>
+        <option value="3">3 months ($27)</option>
+        <option value="6">6 months ($54)</option>
+        <option value="12">12 months ($108)</option>
+      </select>
+    </div>
+    <div class="row">
+      <label for="renew">Renew existing token SHA-256 (optional):</label>
+      <input id="renew" type="text" placeholder="64-char hex sha256(token)" size="42">
+    </div>
+    <button id="btn-pro" type="button">Create XMR Invoice</button>
+    <div id="pro-out"></div>
+  </div>
+
+  <p class="muted">Daemon base: ${safeBase} · Method policy: daemon RPC only (never wallet-rpc).</p>
+</main>
+<script>
+(function () {
+  var freeBtn = document.getElementById("btn-free");
+  var freeOut = document.getElementById("free-out");
+  var proBtn = document.getElementById("btn-pro");
+  var proOut = document.getElementById("pro-out");
+  var pollTimer = null;
+
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c];
+    });
+  }
+
+  freeBtn.addEventListener("click", function () {
+    freeBtn.disabled = true;
+    freeOut.innerHTML = "<p class='muted'>Provisioning…</p>";
+    fetch("/v1/tokens/free", { method: "POST" })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) {
+          freeOut.innerHTML = "<p class='err'>" + esc(res.j.error || "failed") + "</p>";
+          return;
+        }
+        var d = res.j;
+        freeOut.innerHTML =
+          "<p class='ok'>Token provisioned (shown once):</p>" +
+          "<pre>" + esc(d.token) + "</pre>" +
+          "<p class='muted'>Wallet CLI example:</p>" +
+          "<pre>monero-wallet-cli --daemon-address " + esc(d.daemon_address) + "</pre>";
+      })
+      .catch(function () { freeOut.innerHTML = "<p class='err'>network error</p>"; })
+      .finally(function () { freeBtn.disabled = false; });
+  });
+
+  function renderInvoice(inv) {
+    var html =
+      "<p>Invoice <strong>" + esc(inv.invoice_id) + "</strong> · status: <strong>" + esc(inv.status) + "</strong>" +
+      " (" + esc(inv.confirmations) + "/" + esc(inv.required_confirmations) + " confirmations)</p>" +
+      "<p>Send exactly <strong>" + esc(inv.amount_xmr) + " XMR</strong> ($" + esc(inv.price_usd) + " @ $" + esc(inv.rate_usd_per_xmr) + "/XMR) to:</p>" +
+      "<pre>" + esc(inv.address) + "</pre>" +
+      "<p class='muted'>URI:</p><pre>" + esc(inv.uri) + "</pre>";
+    if (inv.token) {
+      html += "<p class='ok'>Pro token active (save now — shown once for 24 h):</p><pre>" + esc(inv.token) + "</pre>";
+    } else if (inv.status === "paid" && inv.renewal) {
+      html += "<p class='ok'>Renewal confirmed. Existing token validity extended.</p>";
+    } else if (inv.status === "expired") {
+      html += "<p class='err'>Invoice expired (" + esc(inv.expire_reason || "timeout") + "). Create a new invoice.</p>";
+    }
+    proOut.innerHTML = html;
+  }
+
+  function pollInvoice(id) {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(function () {
+      fetch("/v1/invoices/" + encodeURIComponent(id))
+        .then(function (r) { return r.json(); })
+        .then(function (inv) {
+          renderInvoice(inv);
+          if (inv.status === "paid" || inv.status === "expired") {
+            clearInterval(pollTimer);
+            pollTimer = null;
+          }
+        })
+        .catch(function () {});
+    }, 5000);
+  }
+
+  proBtn.addEventListener("click", function () {
+    proBtn.disabled = true;
+    proOut.innerHTML = "<p class='muted'>Creating invoice…</p>";
+    var months = Number(document.getElementById("months").value) || 1;
+    var renew = document.getElementById("renew").value.trim();
+    var payload = { months: months };
+    if (renew) payload.renew = renew;
+    fetch("/v1/invoices", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) {
+          proOut.innerHTML = "<p class='err'>" + esc(res.j.error || "failed") + "</p>";
+          return;
+        }
+        renderInvoice(res.j);
+        pollInvoice(res.j.invoice_id);
+      })
+      .catch(function () { proOut.innerHTML = "<p class='err'>network error</p>"; })
+      .finally(function () { proBtn.disabled = false; });
+  });
+})();
+</script>
+</body>
+</html>`;
+}
+
+function invoiceView(ctx: BillingApiCtx, inv: NonNullable<ReturnType<BillingApiCtx["service"]["getInvoice"]>>) {
   const now = ctx.now();
   const token = ctx.service.tokenForInvoice(inv, now);
   const view: Record<string, unknown> = {
@@ -53,9 +288,17 @@ function invoiceView(ctx: Ctx, inv: NonNullable<ReturnType<Ctx["service"]["getIn
   return view;
 }
 
+const MAX_BODY_BYTES = 64 * 1024;
+
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
-  for await (const c of req) chunks.push(c as Buffer);
+  let total = 0;
+  for await (const c of req) {
+    const buf = c as Buffer;
+    total += buf.byteLength;
+    if (total > MAX_BODY_BYTES) throw new InvoiceRequestError("request body too large");
+    chunks.push(buf);
+  }
   if (chunks.length === 0) return {};
   try {
     return JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
@@ -64,12 +307,38 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
   }
 }
 
-export function createBillingApi(ctx: Ctx) {
+export function createBillingApi(ctx: BillingApiCtx) {
+  const throttle = ctx.freeThrottle ?? new FreeTierThrottle();
+  const rpcBaseUrl = ctx.rpcBaseUrl ?? "https://rpc.mnr.network";
+
   return async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", "http://billing.internal");
     const path = url.pathname;
     try {
+      if (req.method === "GET" && (path === "/" || path === "/index.html")) {
+        sendHtml(res, renderSelfServePage(rpcBaseUrl));
+        return;
+      }
+      if (req.method === "GET" && path === "/healthz") {
+        send(res, 200, {
+          ok: true,
+          price_available: ctx.service.priceAvailable(),
+          open_invoices: ctx.service.openInvoiceCount(),
+        });
+        return;
+      }
       if (req.method === "POST" && path === "/v1/tokens/free") {
+        const clientAddr = req.socket?.remoteAddress ?? "local";
+        const verdict = throttle.checkAndRecord(clientAddr, ctx.now());
+        if (!verdict.allowed) {
+          send(
+            res,
+            429,
+            { error: "free tier issuance rate limit exceeded; try again later" },
+            { "Retry-After": String(verdict.retryAfterSecs) },
+          );
+          return;
+        }
         const out = await ctx.service.provisionFree();
         send(res, 200, {
           token: out.token,
@@ -152,12 +421,13 @@ export function createBillingApi(ctx: Ctx) {
   };
 }
 
-export function serve(ctx: Ctx, port = 0) {
+export function serve(ctx: BillingApiCtx, port = 0, host = "127.0.0.1") {
+  const handler = createBillingApi(ctx);
   const server = createServer((req, res) => {
-    void createBillingApi(ctx)(req, res);
+    void handler(req, res);
   });
   return new Promise<{ server: import("node:http").Server; port: number }>((resolve) => {
-    server.listen(port, "127.0.0.1", () => {
+    server.listen(port, host, () => {
       const addr = server.address();
       const p = typeof addr === "object" && addr ? addr.port : port;
       resolve({ server, port: p });

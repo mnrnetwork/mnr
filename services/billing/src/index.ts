@@ -21,3 +21,5 @@ export * from "./provisioning.ts";
 export * from "./edge-client.ts";
 export * from "./invoices.ts";
 export * from "./xmr402.ts";
+export * from "./api.ts";
+export * from "./server.ts";

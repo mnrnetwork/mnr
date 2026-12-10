@@ -26,13 +26,15 @@ export interface TierConfig {
   burst_rps: number;
   /** Daily quota in requests (all requests count, cached or not). */
   daily_quota: number;
+  /** Max concurrent PASSTHROUGH-STREAM (get_blocks.bin) sync streams per isolate. */
+  stream_concurrency?: number;
 }
 
 export const DEFAULT_TIERS: readonly TierConfig[] = [
-  { name: 'free', burst_rps: 2, daily_quota: 10_000 },
-  { name: 'pro', burst_rps: 10, daily_quota: 500_000 },
-  { name: 'business', burst_rps: 50, daily_quota: 5_000_000 },
-  { name: 'sovereign', burst_rps: 100, daily_quota: 50_000_000 },
+  { name: 'free', burst_rps: 2, daily_quota: 10_000, stream_concurrency: 1 },
+  { name: 'pro', burst_rps: 10, daily_quota: 500_000, stream_concurrency: 3 },
+  { name: 'business', burst_rps: 50, daily_quota: 5_000_000, stream_concurrency: 10 },
+  { name: 'sovereign', burst_rps: 100, daily_quota: 50_000_000, stream_concurrency: 50 },
 ];
 
 /** Tenant record cached in KV under `tok:<sha256hex(token)>`. */

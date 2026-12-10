@@ -52,6 +52,8 @@ NODE_C_URL = "https://node-c.INTERNAL_DOMAIN"
 NODE_PRUNED_IDS = "c"
 # Round-robin fallback list for the stale-snapshot path (dispatch.ts):
 NODE_URLS = "https://node-a.INTERNAL_DOMAIN,https://node-b.INTERNAL_DOMAIN,https://node-c.INTERNAL_DOMAIN"
+# Tier config (must match DEFAULT_TIERS in src/types.ts and Ops doc §9; checked by CI test):
+TIERS = '[{"name":"free","burst_rps":2,"daily_quota":10000,"stream_concurrency":1},{"name":"pro","burst_rps":10,"daily_quota":500000,"stream_concurrency":3},{"name":"business","burst_rps":50,"daily_quota":5000000,"stream_concurrency":10},{"name":"sovereign","burst_rps":100,"daily_quota":50000000,"stream_concurrency":50}]'
 
 # --- gateway request path (plan §3.1–3.4): owned by the edge worker ---------
 # Secrets (set with `wrangler secret put`, never committed):

@@ -19,7 +19,7 @@ import { clearAuthCache, isToken, newToken, ROTATION_GRACE_MS, tokenHash } from 
 import { cacheKey, canCacheImmutable, type CacheStore } from '../src/cache';
 import { SNAPSHOT_MAX_AGE_MS } from '../src/do/health/types';
 import { GATEWAY_STATE_ID } from '../src/do/HealthProber';
-import gateway, { buckets, createApp, quota, TenantDO } from '../src/index';
+import gateway, { activeStreams, buckets, createApp, quota, TenantDO } from '../src/index';
 import {
   Class,
   normalizeSwrResult,
@@ -319,6 +319,7 @@ beforeEach(() => {
   clock = T0;
   buckets.clear();
   quota.reset();
+  activeStreams.clear();
   clearAuthCache();
 });
 
@@ -1111,14 +1112,20 @@ describe('immutable + SWR cache with epoch keys and the tip−10 rule', () => {
     await c.settle();
     expect(cache.puts).toHaveLength(1);
 
-    // range crossing the line (50..95): the above-the-line part must not be
-    // frozen, so nothing is cached and every call goes upstream
-    expect((await range(50, 95)).status).toBe(200);
+    // range crossing the line (50..95): split at tip−10 (90) — immutable
+    // prefix [50,90] is cached once while live suffix [91,95] stays uncached
+    const r1 = await range(50, 95);
+    expect(r1.status).toBe(200);
     await c.settle();
-    expect((await range(50, 95)).status).toBe(200);
+    const r2 = await range(50, 95);
+    expect(r2.status).toBe(200);
+    expect(r2.headers.get('mnr-cache')).toBe('partial');
     await c.settle();
-    expect(cache.puts).toHaveLength(1);
-    expect(nodes.calls).toHaveLength(3);
+    // cache puts: [10,80] + [50,90] (live [91,95] is never cached)
+    expect(cache.puts).toHaveLength(2);
+    // upstream calls: [10,80] (1) + [50,90] & [91,95] (2) + [91,95] live only (1) = 4
+    expect(nodes.calls).toHaveLength(4);
+    expect(nodes.calls[3].body.params).toEqual({ start_height: 91, end_height: 95 });
   });
 
   it('canCacheImmutable enforces the boundary, quorum, and degraded rules', () => {

@@ -1,0 +1,23 @@
+# {{ ansible_managed }}
+# mnr Stage 1 billing-api + 10 s wallet watcher (plan §5).
+[Unit]
+Description=mnr Stage 1 Billing API and Invoice Watcher
+After=network-online.target monero-wallet-rpc.service
+Wants=network-online.target monero-wallet-rpc.service
+
+[Service]
+User=mnr-billing
+Group=mnr-billing
+WorkingDirectory=/opt/mnr/services/billing
+EnvironmentFile=/etc/mnr-billing/billing.env
+ExecStart=/usr/bin/node /opt/mnr/services/billing/src/server.ts
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/mnr-billing
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

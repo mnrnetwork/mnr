@@ -10,6 +10,8 @@ export interface MetricsSample {
   method: string;
   tenant_handle?: string;
   outcome: 'hit' | 'miss' | 'deny' | 'error' | 'ratelimited' | 'relay';
+  /** Streamed response bytes (PASSTHROUGH-STREAM capacity metering, plan §3.3). */
+  bytes?: number;
 }
 
 export function recordMetrics(env: Env, sample: MetricsSample): void {
@@ -18,7 +20,7 @@ export function recordMetrics(env: Env, sample: MetricsSample): void {
   try {
     ds.writeDataPoint({
       blobs: [sample.method, sample.outcome],
-      doubles: [1],
+      doubles: [1, sample.bytes ?? 0],
       indexes: sample.tenant_handle ? [sample.tenant_handle] : undefined,
     });
   } catch {

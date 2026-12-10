@@ -291,6 +291,16 @@ export class InvoiceService {
     return { store: this.store, wallet: this.wallet };
   }
 
+  /** Health telemetry for GET /healthz (aggregate counts only, no tenant data). */
+  priceAvailable(): boolean {
+    const rate = this.priceFeed.currentRateUsdPerXmr();
+    return rate != null && Number.isFinite(rate) && rate > 0;
+  }
+
+  openInvoiceCount(): number {
+    return this.store.openInvoices().length;
+  }
+
   /** The raw token for a paid invoice, shown only within TOKEN_WINDOW_SECS
    *  after payment (spec/storefront.md); recomputed from the id, never
    *  stored raw. */

@@ -30,6 +30,8 @@ monero_flags_extra: >-
 
 # node-c only (inventory group var): --prune-blockchain. Default false.
 monero_prune: false
+# Optional Boog900 / community ban list path on disk (plan §4). Empty = disabled.
+monero_ban_list: ""
 
 # cloudflared: pinned GitHub release (sha256 of cloudflared-linux-amd64
 # computed 2026-12-09). Config routes /healthz to node-agent and every other
@@ -49,6 +51,9 @@ node_agent_port: 18082
 disk_alert_threshold_pct: 85
 monero_backup_dir: /var/backups/monero
 monero_backup_retention: 7
+# Optional Cloudflare R2 upload target for nightly LMDB exports (plan §4).
+# Requires rclone remote configured as `r2:` (or awscli S3 credentials).
+monero_backup_r2_bucket: ""
 # node-a only (inventory group var): rsync source for fast initial sync of
 # new nodes from a verified LMDB snapshot over WireGuard.
 # monero_rsync_source: "node-a:/var/lib/monero/.bitmonero"

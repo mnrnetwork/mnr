@@ -11,6 +11,7 @@
 
 import { Hono } from 'hono';
 import {
+  authChallengeHeaders,
   authenticate,
   clearAuthCache,
   extractToken,
@@ -51,6 +52,12 @@ import {
   TokenBucket,
 } from './ratelimit';
 import { Class, lookupOrDeny, normalizeSwrResult, TIP_SAFETY_DEPTH, type Policy } from './methods';
+import {
+  dispatchGetTransactionsBatch,
+  dispatchSplitHeaderRange,
+  IMMUTABLE_TTL_SECS,
+  OUTPUT_IMMUTABLE_TTL_SECS,
+} from './txcache';
 import { KV_KEYS, type Env, type HealthSnapshot, type NodeHealth } from './types';
 import { HEALTH_PROBER_ID } from './do/HealthProber';
 
@@ -61,10 +68,27 @@ export { GatewayState } from './do/GatewayState';
 export { HealthProber, rearmFromCron } from './do/HealthProber';
 export { TenantDO } from './do/TenantDO';
 
-/** Isolate-local rate-limit state (token buckets + quota counters). */
+/** Isolate-local rate-limit state (token buckets + quota counters + active streams). */
 export const buckets = new Map<string, TokenBucket>();
 export const quota = new QuotaLimiter();
+export const activeStreams = new Map<string, number>();
 const flight = new SingleFlight();
+
+/** Plan §3.3 / §7: max request body for non-stream RPC calls (1 MiB). */
+export const MAX_RPC_BODY_BYTES = 1_048_576;
+/** Plan §3.3: idle timeout between chunks on PASSTHROUGH-STREAM responses (15 s). */
+export const STREAM_IDLE_TIMEOUT_MS = 15_000;
+
+const TX_BATCH_METHODS = new Set(['/get_transactions', '/gettransactions']);
+const OUTPUT_IMMUTABLE_METHODS = new Set(['get_output_distribution', 'get_output_histogram']);
+const STREAM_WIRE_PATHS = new Set([
+  '/get_blocks.bin',
+  '/getblocks.bin',
+  '/get_blocks_by_height.bin',
+  '/getblocks_by_height.bin',
+  '/get_hashes.bin',
+  '/gethashes.bin',
+]);
 
 interface RpcBody {
   jsonrpc?: string;
@@ -111,14 +135,16 @@ function waitUntilFor(c: CtxLike, p: Promise<unknown>): void {
   p.catch(() => undefined);
 }
 
-/** Build the app (tests inject a cache store and a clock). */
+/** Build the app (tests inject a cache store, clock, and stream idle timeout). */
 export function createApp(opts: {
   cache?: CacheStore;
   now?: () => number;
+  streamIdleTimeoutMs?: number;
 } = {}): Hono<{ Bindings: Env }> {
   const app = new Hono<{ Bindings: Env }>();
   const now = opts.now ?? (() => Date.now());
   const cache = opts.cache ?? defaultCacheStore();
+  const streamIdleTimeoutMs = opts.streamIdleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
 
   app.get('/healthz', async (c) => {
     const snap = await getSnapshot(c.env, now());
@@ -141,37 +167,64 @@ export function createApp(opts: {
   app.get('/kv/:key', (c) => handleInternalKvGet(c as unknown as CtxLike, c.req.param('key')));
 
   // /v1/<token>/<method> — path-token form (json_rpc and legacy paths)
-  app.all('/v1/:token/*', (c) => handle(c as unknown as CtxLike, now, cache));
+  app.all('/v1/:token/*', (c) => handle(c as unknown as CtxLike, now, cache, streamIdleTimeoutMs));
   // /v1/<token> — bare token path
-  app.all('/v1/:token', (c) => handle(c as unknown as CtxLike, now, cache));
-  // /v1/<method> — Basic-auth form (no token in path)
-  app.all('/v1/*', (c) => handle(c as unknown as CtxLike, now, cache));
+  app.all('/v1/:token', (c) => handle(c as unknown as CtxLike, now, cache, streamIdleTimeoutMs));
+  // /v1/<method> — Basic/Digest auth form (no token in path)
+  app.all('/v1/*', (c) => handle(c as unknown as CtxLike, now, cache, streamIdleTimeoutMs));
+  // /<method> — bare root form for stock Monero wallets (`--daemon-login <tok>:x`)
+  app.all('/:method', (c) => handle(c as unknown as CtxLike, now, cache, streamIdleTimeoutMs));
 
   return app;
 }
 
-async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promise<Response> {
+/** 401 response carrying dual Digest + Basic WWW-Authenticate challenges. */
+function unauthorizedResponse(body: unknown): Response {
+  const headers = authChallengeHeaders();
+  headers.set('content-type', 'application/json');
+  headers.set('cache-control', 'no-store');
+  return new Response(JSON.stringify(body), { status: 401, headers });
+}
+
+async function handle(
+  c: CtxLike,
+  nowFn: () => number,
+  cache: CacheStore,
+  streamIdleTimeoutMs: number,
+): Promise<Response> {
   const url = new URL(c.req.url);
   const now = nowFn();
 
-  // 1. Auth (plan §3.1)
+  // 1. Auth (plan §3.1: path token, HTTP Basic, or stock-wallet HTTP Digest)
   const rawToken = extractToken(url, c.req.header('authorization') ?? null);
   if (rawToken === null) {
-    return jsonResponse(401, jsonRpcError(-32001, 'invalid token'));
+    return unauthorizedResponse(jsonRpcError(-32001, 'invalid token'));
   }
   const auth = await authenticate(c.env, rawToken, now);
   if ('status' in auth) {
-    return jsonResponse(auth.status, auth.body);
+    return auth.status === 401
+      ? unauthorizedResponse(auth.body)
+      : jsonResponse(auth.status, auth.body);
   }
 
-  // 2. Rotation endpoint (plan §3.1): POST /v1/<token>/_gateway/rotate
-  const segs = url.pathname.replace(/^\/v1\//, '').split('/').filter(Boolean);
+  // 2. Rotation endpoint (plan §3.1): POST /v1/<token>/_gateway/rotate or /v1/<token>/rotate
+  const rawPath = url.pathname;
+  const stripped = rawPath.startsWith('/v1/')
+    ? rawPath.slice(4)
+    : rawPath === '/v1'
+      ? ''
+      : rawPath.replace(/^\/+/, '');
+  const segs = stripped.split('/').filter(Boolean);
   // Whether the first segment is a credential must be decided from the path
-  // itself, not the matched Hono route: `/v1/<method>` (Basic auth) also
-  // matches `/v1/:token`. Otherwise the method segment is silently dropped.
-  const pathHasToken = isToken(segs[0] ?? '');
+  // itself, not the matched Hono route: `/v1/<method>` (Basic/Digest auth)
+  // also matches `/v1/:token`. Otherwise the method segment is silently dropped.
+  const pathHasToken = rawPath.startsWith('/v1/') && isToken(segs[0] ?? '');
   const afterToken = pathHasToken ? segs.slice(1) : segs;
-  if (afterToken[0] === '_gateway' && afterToken[1] === 'rotate' && c.req.method === 'POST') {
+  const isRotate =
+    c.req.method === 'POST' &&
+    ((afterToken[0] === '_gateway' && afterToken[1] === 'rotate') ||
+      (afterToken.length === 1 && afterToken[0] === 'rotate'));
+  if (isRotate) {
     return rotate(c.env, auth, now);
   }
 
@@ -225,19 +278,20 @@ async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promi
 
   // Compute request digest once (JSON-RPC hashes method+params without id so
   // incrementing client ids still hit cache and coalesce in SingleFlight).
-  const isCacheableClass =
-    policy.class === Class.Swr ||
-    policy.class === Class.Immutable ||
-    policy.class === Class.ImmutableConditional;
+  const isWholeRequestCacheable =
+    (policy.class === Class.Swr ||
+      policy.class === Class.Immutable ||
+      policy.class === Class.ImmutableConditional) &&
+    !TX_BATCH_METHODS.has(policy.method);
   const reqRpcId =
     methodInfo.transport === 'json-rpc' && methodInfo.body && typeof methodInfo.body === 'object'
       ? (methodInfo.body as RpcBody).id
       : undefined;
   const keyHash =
-    isCacheableClass || policy.class === Class.Passthrough ? await hashOf(methodInfo) : null;
+    isWholeRequestCacheable || policy.class === Class.Passthrough ? await hashOf(methodInfo) : null;
 
   // 7. Cache-hit path (plan §3.2): local accounting only, no DO touch.
-  if (isCacheableClass && keyHash) {
+  if (isWholeRequestCacheable && keyHash) {
     const ck = cacheKey(snapshot?.epoch ?? 0, policy.method, keyHash);
     const hit = await cache.match(ck);
     if (hit) {
@@ -253,6 +307,7 @@ async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promi
         // still learns the published staleness bound (plan §3.3 SWR row).
         for (const [name, value] of Object.entries(swrHeaders())) headers.set(name, value);
       }
+      recordMetrics(c.env, { method: policy.method, tenant_handle: handleOf(auth), outcome: 'hit' });
       if (methodInfo.transport === 'json-rpc' && reqRpcId !== undefined) {
         const hitBytes = await hit.arrayBuffer();
         const rewritten = rewriteRpcIdBytes(hitBytes, reqRpcId);
@@ -292,12 +347,28 @@ async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promi
   }
 
   if (policy.class === Class.PassthroughStream) {
+    const streamLimit = tier.stream_concurrency ?? 1;
+    const active = activeStreams.get(auth.tenant_id) ?? 0;
+    if (active >= streamLimit) {
+      recordMetrics(c.env, {
+        method: policy.method,
+        tenant_handle: handleOf(auth),
+        outcome: 'ratelimited',
+      });
+      return rateLimitResponse(now + 1000);
+    }
     const allowPruned = wantsPruned(url);
     const ranked = rankNodes(snapshot, allowPruned);
     const nodes = ranked.length > 0 ? ranked : fallbackNodes(c.env, allowPruned);
-    const res = await dispatchStream(c, nodes, methodInfo, url);
-    recordMetrics(c.env, { method: policy.method, tenant_handle: handleOf(auth), outcome: 'miss' });
-    return res;
+    return dispatchStream(
+      c,
+      nodes,
+      methodInfo,
+      url,
+      auth,
+      policy.method,
+      streamIdleTimeoutMs,
+    );
   }
 
   // SWR / IMMUTABLE / IMMUTABLE-CONDITIONAL / PASSTHROUGH → single node on
@@ -308,6 +379,57 @@ async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promi
       ? rankedAll.filter((n) => n.on_quorum_tip)
       : rankedAll;
   const use = ranked.length > 0 ? ranked : rankedAll;
+
+  // Plan §3.3: per-tx-hash batch cache + reassembly for /get_transactions.
+  if (TX_BATCH_METHODS.has(policy.method) && !methodInfo.isBinary && use.length > 0) {
+    const batched = await dispatchGetTransactionsBatch({
+      env: c.env,
+      cache,
+      snapshot,
+      ranked: use,
+      wirePath: methodInfo.wirePath,
+      body: methodInfo.body,
+      timeoutMs: policy.timeout_ms,
+      waitUntil: (p) => waitUntilFor(c, p),
+    });
+    if (batched) {
+      recordMetrics(c.env, {
+        method: policy.method,
+        tenant_handle: handleOf(auth),
+        outcome: batched.cacheHit ? 'hit' : batched.status >= 500 ? 'error' : 'miss',
+      });
+      return batched.response;
+    }
+  }
+
+  // Plan §3.3: split get_block_headers_range straddling quorum_tip − 10 into
+  // cached immutable prefix + uncached live suffix and merge `headers`.
+  if (RANGE_METHODS.has(policy.method) && snapshot && !snapshot.degraded && snapshot.quorum_tip !== null && use.length > 0) {
+    const bounds = rangeBounds(methodInfo.body);
+    const safeHeight = snapshot.quorum_tip - TIP_SAFETY_DEPTH;
+    if (bounds && bounds.start <= safeHeight && bounds.end > safeHeight) {
+      const split = await dispatchSplitHeaderRange({
+        env: c.env,
+        cache,
+        snapshot,
+        ranked: use,
+        method: policy.method,
+        rpcId: reqRpcId,
+        bounds,
+        timeoutMs: policy.timeout_ms,
+        validate: quorumValidator(snapshot),
+        waitUntil: (p) => waitUntilFor(c, p),
+      });
+      if (split) {
+        recordMetrics(c.env, {
+          method: policy.method,
+          tenant_handle: handleOf(auth),
+          outcome: split.status >= 500 ? 'error' : 'miss',
+        });
+        return split.response;
+      }
+    }
+  }
 
   const resolvedHash = keyHash ?? (await hashOf(methodInfo));
   const outcome = await flight.run(
@@ -335,11 +457,10 @@ async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promi
     });
   };
 
-  // cache writes (plan §3.3): IMMUTABLE below the tip−10 safety line — for a
-  // range request that means the WHOLE range must sit at or below the line,
-  // otherwise the answer above the line would be frozen too (the range is then
-  // passed through on every call). Never cache HTTP-200 JSON-RPC error bodies.
-  if (outcome.ok && !outcome.hasRpcError && snapshot) {
+  // cache writes (plan §3.3): IMMUTABLE below the tip−10 safety line (30 d for
+  // blocks/headers, 24 h for output distribution/histogram with to_height <= tip−10).
+  // Never cache HTTP-200 JSON-RPC error bodies.
+  if (outcome.ok && !outcome.hasRpcError && snapshot && isWholeRequestCacheable) {
     if (
       policy.class === Class.Immutable ||
       policy.class === Class.ImmutableConditional
@@ -348,9 +469,12 @@ async function handle(c: CtxLike, nowFn: () => number, cache: CacheStore): Promi
         const ck = cacheKey(snapshot.epoch ?? 0, policy.method, resolvedHash);
         const toCache = makeClientResponse(false);
         toCache.headers.set('cache-control', hitCacheControl());
+        const ttlSeconds = OUTPUT_IMMUTABLE_METHODS.has(policy.method)
+          ? OUTPUT_IMMUTABLE_TTL_SECS
+          : IMMUTABLE_TTL_SECS;
         waitUntilFor(
           c,
-          cache.put(ck, toCache, { ttlSeconds: 2_592_000 }).catch(() => undefined),
+          cache.put(ck, toCache, { ttlSeconds }).catch(() => undefined),
         );
       }
     } else if (policy.class === Class.Swr) {
@@ -380,6 +504,20 @@ function canCacheImmutableResponse(
   methodInfo: MethodInfo,
   snapshot: HealthSnapshot,
 ): boolean {
+  if (OUTPUT_IMMUTABLE_METHODS.has(policy.method)) {
+    if (snapshot.degraded || snapshot.quorum_tip === null) return false;
+    const p =
+      methodInfo.body && typeof methodInfo.body === 'object'
+        ? (methodInfo.body as RpcBody).params
+        : undefined;
+    if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
+    const rec = p as Record<string, unknown>;
+    const toHeight = typeof rec.to_height === 'number' ? rec.to_height : null;
+    if (toHeight === null || toHeight <= 0) return false;
+    const fromHeight = typeof rec.from_height === 'number' ? rec.from_height : 0;
+    if (fromHeight < 0 || fromHeight > toHeight) return false;
+    return toHeight <= snapshot.quorum_tip - TIP_SAFETY_DEPTH;
+  }
   if (!RANGE_METHODS.has(policy.method)) {
     return canCacheImmutable(snapshot, requestedHeight(methodInfo));
   }
@@ -612,7 +750,21 @@ async function extractMethod(c: CtxLike, segs: string[], afterToken: string[], p
   if (last === 'json_rpc' || last === 'jsonrpc') {
     let body: RpcBody;
     try {
-      body = await c.req.json<RpcBody>();
+      if (typeof c.req.arrayBuffer === 'function') {
+        const raw = await c.req.arrayBuffer();
+        if (raw.byteLength > MAX_RPC_BODY_BYTES) {
+          return {
+            name: '',
+            transport: 'json-rpc',
+            wirePath: '/json_rpc',
+            body: null,
+            error: jsonResponse(413, jsonRpcError(-32600, 'request body too large')),
+          };
+        }
+        body = JSON.parse(new TextDecoder().decode(raw)) as RpcBody;
+      } else {
+        body = await c.req.json<RpcBody>();
+      }
     } catch {
       return {
         name: '',
@@ -622,7 +774,7 @@ async function extractMethod(c: CtxLike, segs: string[], afterToken: string[], p
         error: jsonResponse(400, { jsonrpc: '2.0', error: { code: -32700, message: 'parse error' } }),
       };
     }
-    if (typeof body.method !== 'string') {
+    if (typeof body?.method !== 'string') {
       return {
         name: '',
         transport: 'json-rpc',
@@ -645,8 +797,18 @@ async function extractMethod(c: CtxLike, segs: string[], afterToken: string[], p
   }
   const wire = '/' + (afterToken[0] ?? '');
   const isBinary = wire.endsWith('.bin');
+  const isStreamPath = STREAM_WIRE_PATHS.has(wire);
   if (typeof c.req.arrayBuffer === 'function') {
     const raw = await c.req.arrayBuffer();
+    if (!isStreamPath && raw.byteLength > MAX_RPC_BODY_BYTES) {
+      return {
+        name: wire,
+        transport: 'legacy',
+        wirePath: wire,
+        body: null,
+        error: jsonResponse(413, jsonRpcError(-32600, 'request body too large')),
+      };
+    }
     if (isBinary) {
       return {
         name: wire,
@@ -689,43 +851,139 @@ function wantsPruned(url: URL): boolean {
   return url.searchParams.get('prune') === 'true' || url.searchParams.get('prune') === '1';
 }
 
-async function dispatchStream(c: CtxLike, nodes: NodeHealth[], methodInfo: MethodInfo, url: URL): Promise<Response> {
+async function dispatchStream(
+  c: CtxLike,
+  nodes: NodeHealth[],
+  methodInfo: MethodInfo,
+  url: URL,
+  auth: AuthResult,
+  methodName: string,
+  idleTimeoutMs: number,
+): Promise<Response> {
   if (nodes.length === 0) {
+    recordMetrics(c.env, { method: methodName, tenant_handle: handleOf(auth), outcome: 'error' });
     return jsonResponse(503, { jsonrpc: '2.0', error: { code: -32000, message: 'no healthy nodes' } });
   }
-  const streamContentType = methodInfo.isBinary
-    ? 'application/octet-stream'
-    : methodInfo.body !== null
-      ? 'application/json'
-      : undefined;
-  const streamBody: string | ArrayBuffer | undefined = methodInfo.isBinary
-    ? (methodInfo.rawBody ?? undefined)
-    : methodInfo.body !== null
-      ? JSON.stringify(methodInfo.body)
-      : undefined;
-  const headers = nodeHeaders(c.env, streamContentType);
-  const path = methodInfo.wirePath + url.search;
-  for (let i = 0; i < Math.min(2, nodes.length); i++) {
-    const node = nodes[i];
-    const res = await fetchNode(
-      node,
-      path,
-      {
-        method: 'POST',
-        body: streamBody,
-      },
-      60_000,
-      headers,
-    );
-    if (res !== null && res.status < 500) {
-      const out = new Response(res.body, res);
-      out.headers.set('mnr-upstream', node.id);
-      out.headers.set('mnr-verify', 'none');
-      if (i > 0) out.headers.set('mnr-failover', '1');
-      return out; // streamed body-through, no buffering
+  activeStreams.set(auth.tenant_id, (activeStreams.get(auth.tenant_id) ?? 0) + 1);
+  let released = false;
+  const release = (bytes: number, outcome: 'miss' | 'error') => {
+    if (released) return;
+    released = true;
+    const cur = (activeStreams.get(auth.tenant_id) ?? 1) - 1;
+    if (cur <= 0) activeStreams.delete(auth.tenant_id);
+    else activeStreams.set(auth.tenant_id, cur);
+    recordMetrics(c.env, { method: methodName, tenant_handle: handleOf(auth), outcome, bytes });
+  };
+
+  try {
+    const streamContentType = methodInfo.isBinary
+      ? 'application/octet-stream'
+      : methodInfo.body !== null
+        ? 'application/json'
+        : undefined;
+    const streamBody: string | ArrayBuffer | undefined = methodInfo.isBinary
+      ? (methodInfo.rawBody ?? undefined)
+      : methodInfo.body !== null
+        ? JSON.stringify(methodInfo.body)
+        : undefined;
+    const headers = nodeHeaders(c.env, streamContentType);
+    const path = methodInfo.wirePath + url.search;
+    for (let i = 0; i < Math.min(2, nodes.length); i++) {
+      const node = nodes[i];
+      const res = await fetchNode(
+        node,
+        path,
+        {
+          method: 'POST',
+          body: streamBody,
+        },
+        60_000,
+        headers,
+      );
+      if (res !== null && res.status < 500) {
+        const outHeaders = new Headers(res.headers);
+        outHeaders.set('mnr-upstream', node.id);
+        outHeaders.set('mnr-verify', 'none');
+        if (i > 0) outHeaders.set('mnr-failover', '1');
+        if (!res.body) {
+          release(0, 'miss');
+          return new Response(null, { status: res.status, statusText: res.statusText, headers: outHeaders });
+        }
+        const upstreamBody = res.body;
+        const metered = meterStreamWithIdleTimeout(upstreamBody, idleTimeoutMs, release);
+        return new Response(metered, {
+          status: res.status,
+          statusText: res.statusText,
+          headers: outHeaders,
+        });
+      }
     }
+    release(0, 'error');
+    return jsonResponse(502, { jsonrpc: '2.0', error: { code: -32603, message: 'upstream error' } });
+  } catch (err) {
+    release(0, 'error');
+    throw err;
   }
-  return jsonResponse(502, { jsonrpc: '2.0', error: { code: -32603, message: 'upstream error' } });
+}
+
+/**
+ * Wrap a ReadableStream without buffering: count streamed bytes, enforce an
+ * inter-chunk idle timeout (plan §3.3: 15 s), and invoke `onFinish` exactly
+ * once on completion, error, idle timeout, or client cancel.
+ */
+function meterStreamWithIdleTimeout(
+  upstream: ReadableStream<Uint8Array>,
+  idleTimeoutMs: number,
+  onFinish: (bytes: number, outcome: 'miss' | 'error') => void,
+): ReadableStream<Uint8Array> {
+  const reader = upstream.getReader();
+  let bytes = 0;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+
+  const clearTimer = () => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      clearTimer();
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        idleTimer = setTimeout(() => {
+          timedOut = true;
+          reject(new Error('stream idle timeout'));
+        }, idleTimeoutMs);
+      });
+      try {
+        const result = await Promise.race([reader.read(), timeoutPromise]);
+        clearTimer();
+        if (result.done) {
+          onFinish(bytes, 'miss');
+          controller.close();
+          return;
+        }
+        if (result.value) {
+          bytes += result.value.byteLength;
+          controller.enqueue(result.value);
+        }
+      } catch (err) {
+        clearTimer();
+        if (timedOut) {
+          reader.cancel('stream idle timeout').catch(() => undefined);
+        }
+        onFinish(bytes, 'error');
+        controller.error(err);
+      }
+    },
+    cancel(reason) {
+      clearTimer();
+      onFinish(bytes, 'miss');
+      return reader.cancel(reason);
+    },
+  });
 }
 
 /**
