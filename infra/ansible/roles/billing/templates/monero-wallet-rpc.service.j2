@@ -15,6 +15,7 @@ ExecStart=/usr/local/bin/monero-wallet-rpc \
   --wallet-file /var/lib/mnr-billing/wallet/mnr-viewonly \
   --password-file /etc/mnr-billing/wallet.pass \
   --daemon-address {{ billing_daemon_address | default('rpc.mnr.network:443') }} \
+  --daemon-ssl {{ billing_daemon_ssl | default('enabled') }} \
   --daemon-login ${BILLING_DAEMON_LOGIN} \
   --rpc-bind-ip 127.0.0.1 \
   --rpc-bind-port {{ billing_wallet_rpc_port | default(18083) }} \

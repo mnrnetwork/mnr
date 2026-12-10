@@ -58,6 +58,18 @@
   notify:
     - Restart monero-wallet-rpc
 
+- name: Verify pre-built services/billing/dist/server.js exists on control host
+  delegate_to: localhost
+  become: false
+  ansible.builtin.stat:
+    path: "{{ playbook_dir }}/../../services/billing/dist/server.js"
+  register: billing_dist_stat
+
+- name: Fail if services/billing/dist/ has not been built locally
+  ansible.builtin.fail:
+    msg: "services/billing/dist/server.js is missing on control host — run `cd services/billing && npm run build` before executing billing.yml."
+  when: not billing_dist_stat.stat.exists
+
 - name: Deploy pre-built mnr-billing dist/ artifacts (run `npm run build` in services/billing first)
   ansible.builtin.copy:
     src: "{{ playbook_dir }}/../../services/billing/dist/"
@@ -140,6 +152,16 @@
   notify:
     - Reload systemd
     - Restart mnr-billing
+
+- name: Pre-flight verify BILLING_DAEMON_LOGIN authenticates against the RPC gateway
+  ansible.builtin.command: >
+    curl -fsS --max-time 10 --digest
+    -u "{{ vault_billing_daemon_login }}"
+    "https://{{ billing_daemon_address | default('rpc.mnr.network:443') }}/get_height"
+  register: daemon_login_check
+  changed_when: false
+  no_log: true
+  when: not (billing_skip_daemon_preflight | default(false) | bool)
 
 - name: Enable and start billing services (once view-only wallet is present)
   ansible.builtin.systemd:

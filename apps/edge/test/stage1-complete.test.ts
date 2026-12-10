@@ -28,7 +28,7 @@ import {
   MAX_RPC_BODY_BYTES,
   quota,
 } from '../src/index';
-import { OUTPUT_IMMUTABLE_TTL_SECS } from '../src/txcache';
+import { OUTPUT_IMMUTABLE_TTL_SECS, UNVERIFIED_TX_TTL_SECS } from '../src/txcache';
 import {
   DEFAULT_TIERS,
   KV_KEYS,
@@ -316,6 +316,7 @@ describe('Stage 1 caching: per-tx /get_transactions, split header range, output 
     expect(b1.txs.map((t) => t.tx_hash)).toEqual([H1, H2, H3]);
     expect(cache.puts).toHaveLength(1);
     expect(cache.puts[0].key).toContain(H1);
+    expect(cache.puts[0].ttlSeconds).toBe(UNVERIFIED_TX_TTL_SECS);
 
     // Call 2: [H1] with split=false → full cache hit, zero upstream calls, honest mnr-verify: none
     const r2 = await app.fetch(
@@ -634,6 +635,41 @@ describe('Stage 1 hardening: streaming 1 MiB cap, stream concurrency, byte meter
     expect(res.status).toBe(200);
     await expect(res.arrayBuffer()).rejects.toThrow(/byte cap exceeded/i);
     expect(activeStreams.get('t1')).toBeUndefined();
+  });
+
+  it('M-F: rejects /provision and /kv/:key on public rpc.* host even with valid EDGE_SERVICE_TOKEN', async () => {
+    const { env } = makeEnv({ snapshot: makeSnapshot() });
+    env.EDGE_SERVICE_TOKEN = 'secret-svc-tok';
+    const app = createApp({ cache: new MemoryCache(), now });
+
+    const pubProv = await app.fetch(
+      new Request('https://rpc.mnr.network/provision', {
+        method: 'POST',
+        headers: { authorization: 'Bearer secret-svc-tok' },
+        body: JSON.stringify({ tenant_id: 't1', tier: 'pro', token_hash: 'a'.repeat(64), valid_until: T0 + 1000 }),
+      }),
+      env,
+    );
+    expect(pubProv.status).toBe(404);
+
+    const pubKv = await app.fetch(
+      new Request(`https://rpc.mnr.network/kv/tok:${'a'.repeat(64)}`, {
+        method: 'GET',
+        headers: { authorization: 'Bearer secret-svc-tok' },
+      }),
+      env,
+    );
+    expect(pubKv.status).toBe(404);
+
+    const intProv = await app.fetch(
+      new Request('https://internal.rpc.mnr.network/provision', {
+        method: 'POST',
+        headers: { authorization: 'Bearer secret-svc-tok' },
+        body: JSON.stringify({ tenant_id: 't1', tier: 'pro', token_hash: 'a'.repeat(64), valid_until: T0 + 1000 }),
+      }),
+      env,
+    );
+    expect(intProv.status).toBe(200);
   });
 });
 

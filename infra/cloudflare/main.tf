@@ -14,9 +14,9 @@ resource "cloudflare_zone_settings_override" "mnr" {
     min_tls_version          = "1.2"
     tls_1_3                  = "on"
     automatic_https_rewrites = "on"
-    # Keep managed/JS challenges off: stock Monero wallets cannot solve JS
-    # challenges on flagged IPs/ASNs (matches Bot Fight Mode OFF below).
-    security_level           = "essentially_off"
+    # Keep medium protection for the marketing site; rpc.<domain> skips
+    # managed/JS challenges via the wallet-safe WAF skip rule below.
+    security_level           = "medium"
   }
 }
 
@@ -187,6 +187,16 @@ resource "cloudflare_ruleset" "waf_baseline" {
   description = "Wallet-safe RPC method/verb filter; no JS challenges or Bot Fight Mode."
   kind        = "zone"
   phase       = "http_request_firewall_custom"
+
+  rules {
+    action      = "skip"
+    description = "Skip security-level / browser-integrity JS challenges on rpc.<domain> for stock Monero wallets"
+    enabled     = true
+    expression  = "(http.host eq \"${local.public_rpc_host}\")"
+    action_parameters {
+      products = ["securityLevel", "bic"]
+    }
+  }
 
   rules {
     action      = "block"

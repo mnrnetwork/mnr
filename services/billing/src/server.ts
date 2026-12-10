@@ -55,14 +55,25 @@ export async function startBillingServer(
   const walletPass = env.WALLET_RPC_PASS?.trim() || "";
   const wallet = new HttpWalletRpc(walletUrl, walletUser, walletPass);
 
+  const edgeInternalUrl = requireEnv(env, "EDGE_INTERNAL_URL");
+  const cfAccessClientId = env.CF_ACCESS_CLIENT_ID?.trim() || undefined;
+  const cfAccessClientSecret = env.CF_ACCESS_CLIENT_SECRET?.trim() || undefined;
+  const edgeHost = new URL(edgeInternalUrl).hostname.toLowerCase();
+  const isLocalEdge = edgeHost === "127.0.0.1" || edgeHost === "localhost" || edgeHost === "::1";
+  if (!isLocalEdge && env.ALLOW_NO_CF_ACCESS !== "1" && (!cfAccessClientId || !cfAccessClientSecret)) {
+    throw new Error(
+      "CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET are required for non-loopback EDGE_INTERNAL_URL",
+    );
+  }
+
   const provisioner = createEdgeProvisioner({
     cfApiToken: requireEnv(env, "CF_API_TOKEN"),
     cfAccountId: requireEnv(env, "CF_ACCOUNT_ID"),
     cfKvNamespaceId: requireEnv(env, "CF_KV_NAMESPACE_ID"),
-    edgeInternalUrl: requireEnv(env, "EDGE_INTERNAL_URL"),
+    edgeInternalUrl,
     edgeServiceToken: requireEnv(env, "EDGE_SERVICE_TOKEN"),
-    cfAccessClientId: env.CF_ACCESS_CLIENT_ID?.trim() || undefined,
-    cfAccessClientSecret: env.CF_ACCESS_CLIENT_SECRET?.trim() || undefined,
+    cfAccessClientId,
+    cfAccessClientSecret,
     rpcBaseUrl,
   });
 

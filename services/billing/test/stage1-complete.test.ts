@@ -40,12 +40,14 @@ describe("MultiSourcePriceFeed (median + outlier + volatility circuit breaker + 
     expect(await feed.refresh()).toBe(152);
     expect(feed.currentRateUsdPerXmr()).toBe(152);
 
-    // Volatility circuit breaker: 2 colluding sources jump +150% → rejected, previous fresh rate preserved
+    // Volatility circuit breaker: 1st tick >25% jump is rejected; 2nd confirming tick accepts real move
     clock += 60;
     prices = { kraken: "152.00", cg: 400.0, bfx: 405.0 };
     expect(await feed.refresh()).toBe(152);
+    clock += 60;
+    expect(await feed.refresh()).toBe(402.5);
 
-    // Staleness guard: if circuit breaker keeps rejecting past maxStaleSecs (600s), fails closed to null
+    // Staleness guard: fails closed past maxStaleSecs (600s)
     clock += 601;
     expect(feed.currentRateUsdPerXmr()).toBeNull();
   });
@@ -224,6 +226,28 @@ describe("Billing SQLite renewal, Access headers, per-client proxy throttling, U
       expect(hz2).toEqual({ ok: true, price_available: false, open_invoices: 1 });
     } finally {
       server.close();
+    }
+  });
+
+  it("M-C: fails fast at startup if CF_ACCESS_* is missing for a non-loopback EDGE_INTERNAL_URL", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mnr-billing-mc-"));
+    try {
+      await expect(
+        startBillingServer({
+          BILLING_BIND: "127.0.0.1",
+          BILLING_PORT: "0",
+          BILLING_DB_PATH: join(dir, "billing.sqlite"),
+          BILLING_SECRET_PATH: join(dir, "token.secret"),
+          CF_API_TOKEN: "test-cf-token",
+          CF_ACCOUNT_ID: "test-acct",
+          CF_KV_NAMESPACE_ID: "test-kv",
+          EDGE_INTERNAL_URL: "https://internal.rpc.mnr.network",
+          EDGE_SERVICE_TOKEN: "test-svc-token",
+          FIXED_XMR_USD: "150",
+        }),
+      ).rejects.toThrow(/CF_ACCESS_CLIENT_ID/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

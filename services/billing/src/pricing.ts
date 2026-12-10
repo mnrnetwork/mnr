@@ -111,6 +111,7 @@ export class MultiSourcePriceFeed implements PriceFeed {
 
   private lastRate: number | null = null;
   private lastUpdatedAt = 0;
+  private pendingExtremeRate: number | null = null;
 
   constructor(opts: MultiSourcePriceFeedOptions = {}) {
     this.sources = opts.sources ?? DEFAULT_PRICE_SOURCES;
@@ -157,10 +158,22 @@ export class MultiSourcePriceFeed implements PriceFeed {
     const candidate = median(inliers);
     const prevFresh = this.currentRateUsdPerXmr();
     if (prevFresh !== null && Math.abs(candidate - prevFresh) / prevFresh > this.maxStepChangePct) {
-      // Volatility circuit breaker: refuse sudden jumps (>maxStepChangePct);
-      // if sustained past maxStaleSecs the feed fails closed to null (503).
+      // Volatility circuit breaker: require two consecutive agreeing refreshes
+      // before accepting a >25% move, blocking single-tick spikes while
+      // allowing genuine large market moves to recover cleanly.
+      if (
+        this.pendingExtremeRate !== null &&
+        Math.abs(candidate - this.pendingExtremeRate) / this.pendingExtremeRate <= this.maxDeviationPct
+      ) {
+        this.pendingExtremeRate = null;
+        this.lastRate = candidate;
+        this.lastUpdatedAt = this.now();
+        return this.lastRate;
+      }
+      this.pendingExtremeRate = candidate;
       return prevFresh;
     }
+    this.pendingExtremeRate = null;
     this.lastRate = candidate;
     this.lastUpdatedAt = this.now();
     return this.lastRate;

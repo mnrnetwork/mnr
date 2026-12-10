@@ -13,6 +13,10 @@ import type { Env, HealthSnapshot, NodeHealth } from './types';
 
 export const IMMUTABLE_TTL_SECS = 2_592_000; // 30 days (plan §3.3)
 export const OUTPUT_IMMUTABLE_TTL_SECS = 86_400; // 24 hours (plan §3.3)
+/** Bound exposure of unverified tx entries until Keccak-256 blob hashing runs at edge. */
+export const UNVERIFIED_TX_TTL_SECS = 3_600; // 1 hour
+/** monerod caps get_block_headers_range at 1000 headers per call. */
+export const MAX_HEADER_RANGE_SPLIT = 1000;
 
 interface CachedTxRecord {
   tx: Record<string, unknown>;
@@ -200,11 +204,12 @@ export async function dispatchGetTransactionsBatch(opts: {
     fetchedByHash.set(hash, rec);
 
     // Cache only confirmed txs with integer block_height <= safeHeight and !in_pool.
+    // Bounded to 1 h (UNVERIFIED_TX_TTL_SECS) until edge performs Keccak-256 blob hashing.
     const blockHeight = typeof tx.block_height === 'number' && Number.isInteger(tx.block_height) ? tx.block_height : null;
     const inPool = tx.in_pool === true;
     if (!inPool && blockHeight !== null && blockHeight > 0 && blockHeight <= safeHeight) {
       const toCache = jsonResponse(200, rec, { 'cache-control': hitCacheControl() });
-      waitUntil(cache.put(txKey(hash), toCache, { ttlSeconds: IMMUTABLE_TTL_SECS }).catch(() => undefined));
+      waitUntil(cache.put(txKey(hash), toCache, { ttlSeconds: UNVERIFIED_TX_TTL_SECS }).catch(() => undefined));
     }
   }
 
@@ -235,13 +240,17 @@ function assembleTxResponse(
   const txsAsHex: string[] = [];
   const txsAsJson: string[] = [];
   const missed: string[] = [];
+  let allHaveHex = true;
+  let allHaveJson = decodeAsJson;
 
   for (const h of hashes) {
     const rec = records.get(h);
     if (rec) {
       txs.push(rec.tx);
       if (rec.as_hex !== undefined) txsAsHex.push(rec.as_hex);
+      else allHaveHex = false;
       if (decodeAsJson && rec.as_json !== undefined) txsAsJson.push(rec.as_json);
+      else allHaveJson = false;
     } else if (missedSet.has(h) || !records.has(h)) {
       missed.push(h);
     }
@@ -250,8 +259,8 @@ function assembleTxResponse(
   const out: GetTxResponse = {
     status: upstreamBase?.status ?? 'OK',
     txs,
-    ...(txsAsHex.length > 0 ? { txs_as_hex: txsAsHex } : {}),
-    ...(decodeAsJson && txsAsJson.length > 0 ? { txs_as_json: txsAsJson } : {}),
+    ...(txs.length > 0 && allHaveHex ? { txs_as_hex: txsAsHex } : {}),
+    ...(txs.length > 0 && allHaveJson ? { txs_as_json: txsAsJson } : {}),
     ...(missed.length > 0 ? { missed_tx: missed } : {}),
   };
   if (upstreamBase?.top_hash !== undefined) out.top_hash = upstreamBase.top_hash;
@@ -312,6 +321,9 @@ export async function dispatchSplitHeaderRange(opts: {
   if (snapshot.degraded || snapshot.quorum_tip === null) return null;
   const safeHeight = snapshot.quorum_tip - TIP_SAFETY_DEPTH;
   if (!(bounds.start >= 0 && bounds.start <= safeHeight && bounds.end > safeHeight)) return null;
+  // Cap split to monerod's 1000-header limit so oversized ranges never burn
+  // two upstream calls or inflate cache key space.
+  if (bounds.end - bounds.start + 1 > MAX_HEADER_RANGE_SPLIT) return null;
 
   const epoch = snapshot.epoch ?? 0;
   const immKey = cacheKey(epoch, method, `range:${bounds.start}:${safeHeight}`);

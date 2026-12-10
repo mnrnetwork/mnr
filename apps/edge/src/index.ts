@@ -986,6 +986,13 @@ function meterStreamWithIdleTimeout(
   let bytes = 0;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let timedOut = false;
+  let finished = false;
+
+  const finishOnce = (outcome: 'miss' | 'error') => {
+    if (finished) return;
+    finished = true;
+    onFinish(bytes, outcome);
+  };
 
   const clearTimer = () => {
     if (idleTimer !== null) {
@@ -1007,7 +1014,7 @@ function meterStreamWithIdleTimeout(
         const result = await Promise.race([reader.read(), timeoutPromise]);
         clearTimer();
         if (result.done) {
-          onFinish(bytes, 'miss');
+          finishOnce('miss');
           controller.close();
           return;
         }
@@ -1015,7 +1022,7 @@ function meterStreamWithIdleTimeout(
           bytes += result.value.byteLength;
           if (bytes > maxStreamBytes) {
             reader.cancel('stream byte cap exceeded').catch(() => undefined);
-            onFinish(bytes, 'error');
+            finishOnce('error');
             controller.error(new Error('stream byte cap exceeded'));
             return;
           }
@@ -1026,13 +1033,13 @@ function meterStreamWithIdleTimeout(
         if (timedOut) {
           reader.cancel('stream idle timeout').catch(() => undefined);
         }
-        onFinish(bytes, 'error');
+        finishOnce('error');
         controller.error(err);
       }
     },
     cancel(reason) {
       clearTimer();
-      onFinish(bytes, 'miss');
+      finishOnce('miss');
       return reader.cancel(reason);
     },
   });
@@ -1147,8 +1154,23 @@ async function verifyServiceBearer(env: Env, authorization: string | null): Prom
   return null;
 }
 
+/**
+ * Defense-in-depth host gate for internal billing routes (`/provision`, `/kv/:key`):
+ * WAF blocks these paths on `rpc.*`, and the Worker also refuses them on public
+ * `rpc.*` hosts (or any host != `INTERNAL_API_HOST` when explicitly configured).
+ */
+function isInternalRouteHostAllowed(c: CtxLike): boolean {
+  const host = new URL(c.req.url).hostname.toLowerCase();
+  const configured = c.env.INTERNAL_API_HOST?.trim().toLowerCase();
+  if (configured) return host === configured;
+  return !host.startsWith('rpc.');
+}
+
 /** POST /provision — internal billing route forwarding to TenantDO (plan §5). */
 async function handleInternalProvision(c: CtxLike): Promise<Response> {
+  if (!isInternalRouteHostAllowed(c)) {
+    return jsonResponse(404, { error: 'not found' });
+  }
   const denied = await verifyServiceBearer(c.env, c.req.header('authorization') ?? null);
   if (denied) return denied;
   let body: { tenant_id?: string; tier?: string; token_hash?: string; valid_until?: number };
@@ -1183,6 +1205,9 @@ async function handleInternalProvision(c: CtxLike): Promise<Response> {
 
 /** GET /kv/:key — same-colo read-back of tok:<sha256> records for billing (plan §5). */
 async function handleInternalKvGet(c: CtxLike, rawKey: string): Promise<Response> {
+  if (!isInternalRouteHostAllowed(c)) {
+    return jsonResponse(404, { error: 'not found' });
+  }
   const denied = await verifyServiceBearer(c.env, c.req.header('authorization') ?? null);
   if (denied) return denied;
   let key: string;

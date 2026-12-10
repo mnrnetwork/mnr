@@ -110,6 +110,8 @@ export interface Env {
   ACCESS_CLIENT_SECRET?: string;
   /** Service token protecting internal billing /provision and /kv/:key routes (plan §5). */
   EDGE_SERVICE_TOKEN?: string;
+  /** Optional explicit hostname allowed to reach /provision and /kv/:key (default rejects public rpc.*). */
+  INTERNAL_API_HOST?: string;
   /** Fallback node URLs (comma separated) for the stale-snapshot path. */
   NODE_URLS?: string;
   /** Comma-separated pruned node ids (default: "c"). */
