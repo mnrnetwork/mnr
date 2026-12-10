@@ -26,12 +26,13 @@
     port: "22"
     proto: tcp
 
-- name: Allow Monero P2P (the only other public inbound port)
+- name: Allow Monero P2P (the only other public inbound port on monerod nodes)
   community.general.ufw:
     rule: allow
     port: "{{ monero_p2p_port }}"
     proto: "{{ item }}"
   loop: [tcp, udp]
+  when: hardening_allow_p2p | default(true) | bool
 
 - name: Ensure journald drop-in directory exists
   ansible.builtin.file:

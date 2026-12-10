@@ -9,6 +9,8 @@ name = "gateway-edge"
 main = "src/index.ts"
 compatibility_date = "2026-12-01"
 compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+preview_urls = false
 
 # 1-minute cron: re-arms the HealthProber alarm if it ever died. The Worker
 # entry's scheduled() must call rearmFromCron(env) (src/do/HealthProber.ts).

@@ -17,16 +17,99 @@
   ansible.builtin.file:
     path: "{{ item.path }}"
     state: directory
-    owner: mnr-billing
-    group: mnr-billing
+    owner: "{{ item.owner | default('mnr-billing') }}"
+    group: "{{ item.group | default('mnr-billing') }}"
     mode: "{{ item.mode }}"
   loop:
     - { path: /var/lib/mnr-billing, mode: "0700" }
     - { path: /var/lib/mnr-billing/wallet, mode: "0700" }
     - { path: /etc/mnr-billing, mode: "0700" }
-    - { path: /opt/mnr/services/billing, mode: "0755" }
+    - { path: /opt/mnr/services/billing, mode: "0755", owner: root, group: root }
+    - { path: /opt/mnr/services/billing/dist, mode: "0755", owner: root, group: root }
 
-- name: Deploy billing environment file (secrets from vault)
+- name: Check installed Node.js version (requires >= 22.13 for unflagged node:sqlite)
+  ansible.builtin.command: node -e "const [maj,min]=process.versions.node.split('.').map(Number); if (maj < 22 || (maj === 22 && min < 13)) process.exit(1);"
+  register: node_check
+  changed_when: false
+  failed_when: false
+
+- name: Fail if Node.js >= 22.13 is not installed on billing host
+  ansible.builtin.fail:
+    msg: "Node.js >= 22.13 is required on the billing host for unflagged node:sqlite (install Node 22 LTS before running this playbook)."
+  when: node_check.rc != 0
+
+- name: Download pinned Monero CLI archive for monero-wallet-rpc
+  ansible.builtin.get_url:
+    url: "{{ monero_download_base }}/{{ monero_archive }}"
+    dest: "/tmp/{{ monero_archive }}"
+    checksum: "sha256:{{ monero_sha256 }}"
+    mode: "0644"
+
+- name: Extract monero-wallet-rpc from pinned archive
+  ansible.builtin.shell: |
+    set -euo pipefail
+    TMPDIR="$(mktemp -d)"
+    trap 'rm -rf "$TMPDIR"' EXIT
+    tar -xjf "/tmp/{{ monero_archive }}" -C "$TMPDIR" --wildcards --no-anchored 'monero-wallet-rpc'
+    install -o root -g root -m 0755 "$TMPDIR"/*/monero-wallet-rpc /usr/local/bin/monero-wallet-rpc
+  args:
+    executable: /bin/bash
+    creates: /usr/local/bin/monero-wallet-rpc
+  notify:
+    - Restart monero-wallet-rpc
+
+- name: Deploy pre-built mnr-billing dist/ artifacts (run `npm run build` in services/billing first)
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../services/billing/dist/"
+    dest: /opt/mnr/services/billing/dist/
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Restart mnr-billing
+
+- name: Deploy mnr-billing package.json
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../services/billing/package.json"
+    dest: /opt/mnr/services/billing/package.json
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Restart mnr-billing
+
+- name: Verify view-only wallet files exist on billing host (provisioned out-of-band; spend key stays offline)
+  ansible.builtin.stat:
+    path: /var/lib/mnr-billing/wallet/mnr-viewonly.keys
+  register: viewonly_wallet_stat
+
+- name: Warn if view-only wallet has not been copied yet
+  ansible.builtin.debug:
+    msg: "View-only wallet /var/lib/mnr-billing/wallet/mnr-viewonly.keys not found yet; create it offline with `monero-wallet-cli --generate-from-view-key` and copy only the view-only wallet files before starting monero-wallet-rpc."
+  when: not viewonly_wallet_stat.stat.exists
+
+- name: Deploy view-only wallet password file (mode 0600)
+  ansible.builtin.copy:
+    content: "{{ vault_billing_wallet_password }}\n"
+    dest: /etc/mnr-billing/wallet.pass
+    owner: mnr-billing
+    group: mnr-billing
+    mode: "0600"
+  no_log: true
+  notify:
+    - Restart monero-wallet-rpc
+
+- name: Deploy isolated wallet-rpc environment file (least privilege — NO Cloudflare/edge secrets)
+  ansible.builtin.template:
+    src: wallet.env.j2
+    dest: /etc/mnr-billing/wallet.env
+    owner: mnr-billing
+    group: mnr-billing
+    mode: "0600"
+  notify:
+    - Restart monero-wallet-rpc
+
+- name: Deploy billing API environment file (secrets from vault)
   ansible.builtin.template:
     src: billing.env.j2
     dest: /etc/mnr-billing/billing.env
@@ -34,7 +117,6 @@
     group: mnr-billing
     mode: "0600"
   notify:
-    - Restart monero-wallet-rpc
     - Restart mnr-billing
 
 - name: Deploy view-only monero-wallet-rpc systemd unit
@@ -59,11 +141,11 @@
     - Reload systemd
     - Restart mnr-billing
 
-- name: Enable and start billing services
+- name: Enable and start billing services (once view-only wallet is present)
   ansible.builtin.systemd:
     name: "{{ item }}"
     enabled: true
-    state: started
+    state: "{{ 'started' if viewonly_wallet_stat.stat.exists else 'stopped' }}"
     daemon_reload: true
   loop:
     - monero-wallet-rpc

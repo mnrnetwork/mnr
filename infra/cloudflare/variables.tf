@@ -40,7 +40,7 @@ variable "nodes_internal_zone" {
 
 variable "worker_script_name" {
   type        = string
-  default     = "mnr-gateway-edge"
+  default     = "gateway-edge"
   description = "Deployed Cloudflare Worker script name (matches apps/edge/wrangler.toml)."
 }
 

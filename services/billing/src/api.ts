@@ -12,16 +12,18 @@ import { verifyReceipt, xmr402Challenge, atomicToXmr } from "./xmr402.ts";
  * paths, tokens or client addresses.
  */
 
-export interface FreeTierThrottleOptions {
-  /** Max free tokens minted per client hash per rolling hour (default 3). */
+export interface ThrottleOptions {
+  /** Max requests per client key per rolling hour. */
   maxPerClientPerHour?: number;
-  /** Global daily ceiling across all clients (default 500). */
+  /** Global daily ceiling across all clients. */
   maxGlobalPerDay?: number;
 }
 
+export type FreeTierThrottleOptions = ThrottleOptions;
+
 /**
- * Privacy-preserving Free-tier issuance throttle (Ops §3):
- *  - Client key is HMAC-SHA256(ephemeral_process_key, remote_addr) truncated
+ * Privacy-preserving keyed-hash throttle (Ops §3):
+ *  - Client key is HMAC-SHA256(ephemeral_process_key, client_ip) truncated
  *    to 16 hex chars, kept in memory only and rotated on restart.
  *  - Enforces a per-client rolling 1 h cap AND a global 24 h ceiling.
  */
@@ -32,7 +34,7 @@ export class FreeTierThrottle {
   private readonly perClient = new Map<string, number[]>();
   private globalHits: number[] = [];
 
-  constructor(opts: FreeTierThrottleOptions = {}) {
+  constructor(opts: ThrottleOptions = {}) {
     this.hmacKey = randomBytes(32);
     this.maxPerHour = opts.maxPerClientPerHour ?? 3;
     this.maxGlobalPerDay = opts.maxGlobalPerDay ?? 500;
@@ -71,11 +73,42 @@ export class FreeTierThrottle {
   }
 }
 
+function isLoopbackAddr(addr: string): boolean {
+  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+}
+
+/**
+ * Derive the client address for keyed-hash throttling (never stored or logged):
+ * when the API is fronted by cloudflared / local reverse proxy on loopback,
+ * trust CF-Connecting-IP (or the rightmost X-Forwarded-For entry); otherwise
+ * use req.socket.remoteAddress directly so untrusted peers cannot spoof it.
+ */
+export function resolveClientAddress(req: IncomingMessage): string {
+  const remote = req.socket?.remoteAddress ?? "127.0.0.1";
+  if (isLoopbackAddr(remote)) {
+    const cf = req.headers["cf-connecting-ip"];
+    const cfVal = Array.isArray(cf) ? cf[0] : cf;
+    if (cfVal && cfVal.trim().length > 0) return cfVal.trim();
+    const xff = req.headers["x-forwarded-for"];
+    const xffVal = Array.isArray(xff) ? xff[xff.length - 1] : xff;
+    if (xffVal && xffVal.trim().length > 0) {
+      const parts = xffVal.split(",").map((s) => s.trim()).filter(Boolean);
+      const rightmost = parts[parts.length - 1];
+      if (rightmost) return rightmost;
+    }
+  }
+  return remote;
+}
+
 export interface BillingApiCtx {
   service: InvoiceService;
   now: () => number;
-  /** Optional Free-tier throttle; defaults to 3/hour/client and 500/day global. */
+  /** Free-tier throttle; defaults to 3/hour/client and 500/day global. */
   freeThrottle?: FreeTierThrottle;
+  /** Invoice creation + XMR402 challenge throttle; defaults to 10/hour/client and 2000/day global. */
+  invoiceThrottle?: FreeTierThrottle;
+  /** XMR402 receipt verification throttle; defaults to 60/hour/client and 10000/day global. */
+  receiptThrottle?: FreeTierThrottle;
   /** Public RPC base URL displayed on the minimal UI (default https://rpc.mnr.network). */
   rpcBaseUrl?: string;
 }
@@ -102,8 +135,19 @@ function sendHtml(res: ServerResponse, html: string): void {
   res.end(html);
 }
 
+function walletHostPort(rpcBaseUrl: string): string {
+  try {
+    const u = new URL(rpcBaseUrl);
+    const port = u.port || (u.protocol === "https:" ? "443" : "80");
+    return `${u.hostname}:${port}`;
+  } catch {
+    return "rpc.mnr.network:443";
+  }
+}
+
 function renderSelfServePage(rpcBaseUrl: string): string {
   const safeBase = rpcBaseUrl.replace(/[<>"'&]/g, "");
+  const safeHostPort = walletHostPort(rpcBaseUrl).replace(/[<>"'&]/g, "");
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -161,10 +205,12 @@ function renderSelfServePage(rpcBaseUrl: string): string {
     <div id="pro-out"></div>
   </div>
 
-  <p class="muted">Daemon base: ${safeBase} · Method policy: daemon RPC only (never wallet-rpc).</p>
+  <p class="muted">Daemon host: ${safeHostPort} · API base: ${safeBase} · Method policy: daemon RPC only (never wallet-rpc).</p>
 </main>
 <script>
 (function () {
+  var RPC_HOST = "${safeHostPort}";
+  var RPC_BASE = "${safeBase}";
   var freeBtn = document.getElementById("btn-free");
   var freeOut = document.getElementById("free-out");
   var proBtn = document.getElementById("btn-pro");
@@ -175,6 +221,15 @@ function renderSelfServePage(rpcBaseUrl: string): string {
     return String(s).replace(/[&<>"']/g, function (c) {
       return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c];
     });
+  }
+
+  function renderConnectSnippets(token) {
+    return (
+      "<p class='muted'>Stock Monero wallet (CLI / GUI / Cake / Feather — Digest auth):</p>" +
+      "<pre>monero-wallet-cli --daemon-address " + esc(RPC_HOST) + " --daemon-login " + esc(token) + ":x</pre>" +
+      "<p class='muted'>HTTP / curl path-token form:</p>" +
+      "<pre>" + esc(RPC_BASE) + "/v1/" + esc(token) + "/json_rpc</pre>"
+    );
   }
 
   freeBtn.addEventListener("click", function () {
@@ -191,8 +246,7 @@ function renderSelfServePage(rpcBaseUrl: string): string {
         freeOut.innerHTML =
           "<p class='ok'>Token provisioned (shown once):</p>" +
           "<pre>" + esc(d.token) + "</pre>" +
-          "<p class='muted'>Wallet CLI example:</p>" +
-          "<pre>monero-wallet-cli --daemon-address " + esc(d.daemon_address) + "</pre>";
+          renderConnectSnippets(d.token);
       })
       .catch(function () { freeOut.innerHTML = "<p class='err'>network error</p>"; })
       .finally(function () { freeBtn.disabled = false; });
@@ -206,7 +260,9 @@ function renderSelfServePage(rpcBaseUrl: string): string {
       "<pre>" + esc(inv.address) + "</pre>" +
       "<p class='muted'>URI:</p><pre>" + esc(inv.uri) + "</pre>";
     if (inv.token) {
-      html += "<p class='ok'>Pro token active (save now — shown once for 24 h):</p><pre>" + esc(inv.token) + "</pre>";
+      html +=
+        "<p class='ok'>Pro token active (save now — shown once for 24 h):</p><pre>" + esc(inv.token) + "</pre>" +
+        renderConnectSnippets(inv.token);
     } else if (inv.status === "paid" && inv.renewal) {
       html += "<p class='ok'>Renewal confirmed. Existing token validity extended.</p>";
     } else if (inv.status === "expired") {
@@ -308,13 +364,25 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
 }
 
 export function createBillingApi(ctx: BillingApiCtx) {
-  const throttle = ctx.freeThrottle ?? new FreeTierThrottle();
+  const freeThrottle = ctx.freeThrottle ?? new FreeTierThrottle({ maxPerClientPerHour: 3, maxGlobalPerDay: 500 });
+  const invoiceThrottle =
+    ctx.invoiceThrottle ?? new FreeTierThrottle({ maxPerClientPerHour: 10, maxGlobalPerDay: 2000 });
+  const receiptThrottle =
+    ctx.receiptThrottle ?? new FreeTierThrottle({ maxPerClientPerHour: 60, maxGlobalPerDay: 10_000 });
   const rpcBaseUrl = ctx.rpcBaseUrl ?? "https://rpc.mnr.network";
 
   return async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const url = new URL(req.url ?? "/", "http://billing.internal");
-    const path = url.pathname;
     try {
+      let url: URL;
+      try {
+        url = new URL(req.url ?? "/", "http://billing.internal");
+      } catch {
+        send(res, 400, { error: "malformed request url" });
+        return;
+      }
+      const path = url.pathname;
+      const clientAddr = resolveClientAddress(req);
+
       if (req.method === "GET" && (path === "/" || path === "/index.html")) {
         sendHtml(res, renderSelfServePage(rpcBaseUrl));
         return;
@@ -328,8 +396,7 @@ export function createBillingApi(ctx: BillingApiCtx) {
         return;
       }
       if (req.method === "POST" && path === "/v1/tokens/free") {
-        const clientAddr = req.socket?.remoteAddress ?? "local";
-        const verdict = throttle.checkAndRecord(clientAddr, ctx.now());
+        const verdict = freeThrottle.checkAndRecord(clientAddr, ctx.now());
         if (!verdict.allowed) {
           send(
             res,
@@ -349,6 +416,16 @@ export function createBillingApi(ctx: BillingApiCtx) {
         return;
       }
       if (req.method === "POST" && path === "/v1/invoices") {
+        const verdict = invoiceThrottle.checkAndRecord(clientAddr, ctx.now());
+        if (!verdict.allowed) {
+          send(
+            res,
+            429,
+            { error: "invoice creation rate limit exceeded; try again later" },
+            { "Retry-After": String(verdict.retryAfterSecs) },
+          );
+          return;
+        }
         const body = await readJson(req);
         const inv = await ctx.service.createInvoice({
           months: typeof body.months === "number" ? body.months : undefined,
@@ -368,8 +445,16 @@ export function createBillingApi(ctx: BillingApiCtx) {
         return;
       }
       if (req.method === "POST" && path === "/v1/xmr402/challenge") {
-        // Agent flow: create the invoice, answer 402 with its payment
-        // requirements. Same invoice table as the human flow.
+        const verdict = invoiceThrottle.checkAndRecord(clientAddr, ctx.now());
+        if (!verdict.allowed) {
+          send(
+            res,
+            429,
+            { error: "invoice creation rate limit exceeded; try again later" },
+            { "Retry-After": String(verdict.retryAfterSecs) },
+          );
+          return;
+        }
         const body = await readJson(req);
         const inv = await ctx.service.createInvoice({
           months: typeof body.months === "number" ? body.months : undefined,
@@ -379,6 +464,16 @@ export function createBillingApi(ctx: BillingApiCtx) {
         return;
       }
       if (req.method === "POST" && path === "/v1/xmr402/receipt") {
+        const verdict = receiptThrottle.checkAndRecord(clientAddr, ctx.now());
+        if (!verdict.allowed) {
+          send(
+            res,
+            429,
+            { error: "receipt check rate limit exceeded; try again later" },
+            { "Retry-After": String(verdict.retryAfterSecs) },
+          );
+          return;
+        }
         const body = await readJson(req);
         if (typeof body.invoice_id !== "string") {
           send(res, 400, { error: "invoice_id required" });
@@ -424,7 +519,11 @@ export function createBillingApi(ctx: BillingApiCtx) {
 export function serve(ctx: BillingApiCtx, port = 0, host = "127.0.0.1") {
   const handler = createBillingApi(ctx);
   const server = createServer((req, res) => {
-    void handler(req, res);
+    void handler(req, res).catch(() => {
+      if (!res.headersSent) {
+        send(res, 500, { error: "internal" });
+      }
+    });
   });
   return new Promise<{ server: import("node:http").Server; port: number }>((resolve) => {
     server.listen(port, host, () => {

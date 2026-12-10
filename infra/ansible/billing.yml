@@ -1,8 +1,16 @@
 # mnr Stage 1 — billing VPS playbook (docs/stage1-gateway-development-plan.md §5).
-# Installs and hardens the view-only monero-wallet-rpc + mnr-billing API/watcher
-# on an isolated billing host. Both bind loopback only; front with cloudflared
-# or a reverse proxy. Spend key NEVER touches this box.
-- name: Configure mnr Stage 1 billing box
+# Hardens the billing host (UFW default-deny, SSH key-only, unattended upgrades,
+# NO P2P inbound) and installs view-only monero-wallet-rpc + mnr-billing API/watcher.
+# Both bind loopback only; front with cloudflared. Spend key NEVER touches this box.
+- name: Harden billing host (SSH only, no P2P)
+  hosts: billing
+  become: true
+  vars:
+    hardening_allow_p2p: false
+  roles:
+    - hardening
+
+- name: Configure mnr Stage 1 billing services
   hosts: billing
   become: true
   roles:

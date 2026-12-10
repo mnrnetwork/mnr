@@ -61,6 +61,8 @@ export async function startBillingServer(
     cfKvNamespaceId: requireEnv(env, "CF_KV_NAMESPACE_ID"),
     edgeInternalUrl: requireEnv(env, "EDGE_INTERNAL_URL"),
     edgeServiceToken: requireEnv(env, "EDGE_SERVICE_TOKEN"),
+    cfAccessClientId: env.CF_ACCESS_CLIENT_ID?.trim() || undefined,
+    cfAccessClientSecret: env.CF_ACCESS_CLIENT_SECRET?.trim() || undefined,
     rpcBaseUrl,
   });
 
@@ -92,28 +94,46 @@ export async function startBillingServer(
     maxPerClientPerHour: intEnv(env, "FREE_MAX_PER_HOUR", 3),
     maxGlobalPerDay: intEnv(env, "FREE_MAX_PER_DAY", 500),
   });
+  const invoiceThrottle = new FreeTierThrottle({
+    maxPerClientPerHour: intEnv(env, "INVOICE_MAX_PER_HOUR", 10),
+    maxGlobalPerDay: intEnv(env, "INVOICE_MAX_PER_DAY", 2000),
+  });
 
   const { server, port } = await serve(
-    { service, now, freeThrottle, rpcBaseUrl },
+    { service, now, freeThrottle, invoiceThrottle, rpcBaseUrl },
     bindPort,
     bindHost,
   );
 
   const watcherMs = Math.max(1000, intEnv(env, "WATCHER_INTERVAL_MS", 10_000));
   const priceMs = Math.max(10_000, intEnv(env, "PRICE_INTERVAL_MS", 60_000));
-  let watcherBusy = false;
+  let inFlightWatcher: Promise<void> | null = null;
+  let inFlightPrice: Promise<void> | null = null;
+  let closing = false;
 
   const watcherTimer = setInterval(() => {
-    if (watcherBusy) return;
-    watcherBusy = true;
-    void service.runWatcherPass().finally(() => {
-      watcherBusy = false;
-    });
+    if (closing || inFlightWatcher) return;
+    inFlightWatcher = service
+      .runWatcherPass()
+      .then(() => undefined)
+      .catch(() => {
+        process.stderr.write("mnr-billing watcher pass error\n");
+      })
+      .finally(() => {
+        inFlightWatcher = null;
+      });
   }, watcherMs);
 
   const priceTimer = refreshPrice
     ? setInterval(() => {
-        void refreshPrice();
+        if (closing || inFlightPrice) return;
+        inFlightPrice = refreshPrice()
+          .catch(() => {
+            process.stderr.write("mnr-billing price refresh error\n");
+          })
+          .finally(() => {
+            inFlightPrice = null;
+          });
       }, priceMs)
     : null;
 
@@ -125,9 +145,17 @@ export async function startBillingServer(
     async close() {
       if (closed) return;
       closed = true;
+      closing = true;
       clearInterval(watcherTimer);
       if (priceTimer) clearInterval(priceTimer);
+      // Close idle keep-alive sockets immediately so shutdown never hangs.
+      if (typeof server.closeIdleConnections === "function") {
+        server.closeIdleConnections();
+      }
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      // Wait for any in-flight watcher / price refresh before closing DB.
+      if (inFlightWatcher) await inFlightWatcher;
+      if (inFlightPrice) await inFlightPrice;
       await wallet.close();
       store.close();
     },

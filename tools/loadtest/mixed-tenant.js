@@ -79,9 +79,7 @@ export function proTraffic() {
 
 export function freeBurst() {
   if (!FREE_TOKEN) {
-    // Skip when caller did not provide a separate Free token
-    free429Count.add(1);
-    return;
+    throw new Error('Set MNR_FREE_TOKEN (Free tier token) before running mixed-tenant.js');
   }
   const res = http.post(
     `${BASE_URL}/v1/${FREE_TOKEN}/json_rpc`,

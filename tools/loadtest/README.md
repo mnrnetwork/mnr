@@ -5,7 +5,7 @@ Three k6 scenarios matching `docs/stage1-gateway-development-plan.md` §8:
 | Script | Profile | What it verifies |
 |---|---|---|
 | `get-info-storm.js` | 2,000 req/s `get_info` SWR storm with incrementing JSON-RPC `id`s | Cache hit ratio (`mnr-cache: hit`), zero 5xx, `id` echo fidelity, p95 latency |
-| `wallet-sync-replay.js` | 20 concurrent wallet-sync VUs (`get_blocks.bin`, `get_block_headers_range`, `get_transactions`) | Zero 5xx under concurrent binary streaming + range/tx caching |
+| `wallet-sync-replay.js` | 20 concurrent wallet-sync VUs (`get_blocks.bin`, `get_block_headers_range`) | Zero 5xx + binary payload integrity under concurrent streaming (use Sovereign token for 20 VUs or `MNR_SYNC_VUS=3` for Pro) |
 | `mixed-tenant.js` | Mixed Free + Pro tenant profile (3× steady-state + Free burst 429 check) | No cross-tenant interference, Free burst trips HTTP 429 + JSON-RPC `-32005` |
 
 ## Usage

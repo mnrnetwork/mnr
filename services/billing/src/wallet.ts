@@ -15,12 +15,11 @@ export interface WalletAdapter {
 
 /** JSON-RPC error shape from monero-wallet-rpc. */
 export class WalletRpcError extends Error {
-  constructor(
-    message: string,
-    readonly code?: number,
-  ) {
+  readonly code?: number;
+  constructor(message: string, code?: number) {
     super(message);
     this.name = "WalletRpcError";
+    this.code = code;
   }
 }
 
@@ -35,13 +34,22 @@ interface RpcEnvelope {
  *  view-only wallet). Transport is injectable so tests never need a wallet. */
 export class HttpWalletRpc implements WalletAdapter {
   private nextId = 1;
+  private readonly url: string;
+  private readonly username: string;
+  private readonly password: string;
+  private readonly fetchImpl: typeof fetch;
 
   constructor(
-    private readonly url: string,
-    private readonly username: string,
-    private readonly password: string,
-    private readonly fetchImpl: typeof fetch = globalThis.fetch,
-  ) {}
+    url: string,
+    username: string,
+    password: string,
+    fetchImpl: typeof fetch = globalThis.fetch,
+  ) {
+    this.url = url;
+    this.username = username;
+    this.password = password;
+    this.fetchImpl = fetchImpl;
+  }
 
   private async call(method: string, params: Record<string, unknown>): Promise<unknown> {
     const body = {

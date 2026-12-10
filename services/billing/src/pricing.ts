@@ -16,7 +16,10 @@ export interface PriceFeed {
 
 /** A rate feed returning a fixed rate — the local-fixture implementation. */
 export class FixedPriceFeed implements PriceFeed {
-  constructor(private rate: number | null) {}
+  private rate: number | null;
+  constructor(rate: number | null) {
+    this.rate = rate;
+  }
   currentRateUsdPerXmr(): number | null {
     return this.rate;
   }
@@ -84,12 +87,16 @@ export interface MultiSourcePriceFeedOptions {
   minAgreeing?: number;
   /** Per-source HTTP timeout in ms (default 5000). */
   timeoutMs?: number;
+  /** Volatility circuit breaker: reject a refresh that moves >25% from a fresh
+   *  previous rate (prevents 2 faulty sources from shifting prices arbitrarily). */
+  maxStepChangePct?: number;
 }
 
 /**
  * Production multi-source XMR/USD price feed: polls independent public
- * markets, drops >5% outliers, requires >=2 agreeing sources, and fails
- * closed (returns null → HTTP 503) if no accepted rate was obtained within
+ * markets, drops >5% outliers, requires >=2 agreeing sources, enforces a
+ * volatility circuit breaker against the last fresh rate, and fails closed
+ * (returns null → HTTP 503) if no accepted rate was obtained within
  * maxStaleSecs.
  */
 export class MultiSourcePriceFeed implements PriceFeed {
@@ -100,6 +107,7 @@ export class MultiSourcePriceFeed implements PriceFeed {
   private readonly maxDeviationPct: number;
   private readonly minAgreeing: number;
   private readonly timeoutMs: number;
+  private readonly maxStepChangePct: number;
 
   private lastRate: number | null = null;
   private lastUpdatedAt = 0;
@@ -112,6 +120,7 @@ export class MultiSourcePriceFeed implements PriceFeed {
     this.maxDeviationPct = opts.maxDeviationPct ?? 0.05;
     this.minAgreeing = opts.minAgreeing ?? 2;
     this.timeoutMs = opts.timeoutMs ?? 5000;
+    this.maxStepChangePct = opts.maxStepChangePct ?? 0.25;
   }
 
   private async fetchOne(source: PriceSource): Promise<number | null> {
@@ -145,7 +154,14 @@ export class MultiSourcePriceFeed implements PriceFeed {
     if (inliers.length < this.minAgreeing) {
       return this.currentRateUsdPerXmr();
     }
-    this.lastRate = median(inliers);
+    const candidate = median(inliers);
+    const prevFresh = this.currentRateUsdPerXmr();
+    if (prevFresh !== null && Math.abs(candidate - prevFresh) / prevFresh > this.maxStepChangePct) {
+      // Volatility circuit breaker: refuse sudden jumps (>maxStepChangePct);
+      // if sustained past maxStaleSecs the feed fails closed to null (503).
+      return prevFresh;
+    }
+    this.lastRate = candidate;
     this.lastUpdatedAt = this.now();
     return this.lastRate;
   }

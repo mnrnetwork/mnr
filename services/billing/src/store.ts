@@ -291,7 +291,13 @@ export class SqliteBillingStore implements BillingStore {
     this.db
       .prepare(
         `INSERT INTO tenants (id,token_hash,tier,valid_until,status,subaddress,subaddr_index,created_at,updated_at)
-         VALUES (?,?,?,?,?,?,?,?,?)`,
+         VALUES (?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET
+           token_hash=excluded.token_hash,
+           tier=excluded.tier,
+           valid_until=excluded.valid_until,
+           status=excluded.status,
+           updated_at=excluded.updated_at`,
       )
       .run(
         t.id, t.tokenHash, t.tier, t.validUntil ?? null, t.status, t.subaddress ?? null,

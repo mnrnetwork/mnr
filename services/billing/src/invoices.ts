@@ -269,9 +269,10 @@ export class InvoiceService {
     };
     try {
       const result = await this.provisioner.provision(input);
-      this.store.insertTenant(tenant);
       if (renew) {
         this.store.setTenantValidUntil(tenant.id, validUntil, now);
+      } else {
+        this.store.insertTenant(tenant);
       }
       this.store.markPaid(inv.id, now);
       this.store.setProvisioned(inv.id, result.rpcUrl);

@@ -1,5 +1,6 @@
 # {{ ansible_managed }}
 # mnr Stage 1 billing-api + 10 s wallet watcher (plan §5).
+# Runs the compiled JS artifact produced by `npm run build` (Node >= 22.13).
 [Unit]
 Description=mnr Stage 1 Billing API and Invoice Watcher
 After=network-online.target monero-wallet-rpc.service
@@ -10,7 +11,7 @@ User=mnr-billing
 Group=mnr-billing
 WorkingDirectory=/opt/mnr/services/billing
 EnvironmentFile=/etc/mnr-billing/billing.env
-ExecStart=/usr/bin/node /opt/mnr/services/billing/src/server.ts
+ExecStart=/usr/bin/node /opt/mnr/services/billing/dist/server.js
 Restart=always
 RestartSec=5
 NoNewPrivileges=true

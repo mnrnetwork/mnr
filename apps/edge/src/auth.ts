@@ -181,20 +181,25 @@ function digestParam(params: string, name: string): string | null {
 }
 
 /**
- * Dual WWW-Authenticate challenges for 401 responses (matching Stage 0
- * mnr-relay): Digest first for stock Monero wallets (`--daemon-login
- * <token>:x`, which speak Digest only and pass the token in `username`),
- * followed by Basic for curl/scripts/plan §3.1 clients.
+ * Single WWW-Authenticate challenge for 401 responses: Fetch `Headers`
+ * collapses repeated `WWW-Authenticate` values into one comma-joined header
+ * line, which Monero's epee Digest parser rejects (`kParseFailure`). Emit
+ * exactly one scheme per response: Basic when the caller already sent Basic,
+ * and Digest on unauthenticated first contact or Digest retries (stock
+ * wallets using `--daemon-login <token>:x` speak Digest only).
  */
-export function authChallengeHeaders(): Headers {
+export function authChallengeHeaders(authorization?: string | null): Headers {
+  const h = new Headers();
+  if (authorization && /^Basic\s+/i.test(authorization.trim())) {
+    h.set('www-authenticate', 'Basic realm="mnr"');
+    return h;
+  }
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   const nonce = [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
-  const h = new Headers();
-  h.append(
+  h.set(
     'www-authenticate',
     `Digest realm="mnr", qop="auth", algorithm=MD5, nonce="${nonce}", opaque="mnr"`,
   );
-  h.append('www-authenticate', 'Basic realm="mnr"');
   return h;
 }
 

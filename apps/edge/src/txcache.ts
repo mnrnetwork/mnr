@@ -29,6 +29,7 @@ interface GetTxRequest {
 
 interface GetTxResponse {
   status?: string;
+  error?: unknown;
   txs?: Array<Record<string, unknown>>;
   txs_as_hex?: string[];
   txs_as_json?: string[];
@@ -36,20 +37,29 @@ interface GetTxResponse {
   [k: string]: unknown;
 }
 
-const TX_HASH_RE = /^[0-9a-fA-F]{64}$/;
+interface BlockHeaderLike {
+  height?: unknown;
+  hash?: unknown;
+  prev_hash?: unknown;
+  [k: string]: unknown;
+}
+
+const HEX64_RE = /^[0-9a-fA-F]{64}$/;
 
 /**
  * Per-tx-hash batch cache for `/get_transactions` and `/gettransactions`
  * (plan §3.3):
- *  - Looks up each hash individually under `e<epoch>:tx:<hash>:<flags>`.
- *  - Serves full hits from cache with zero upstream calls.
- *  - On partial/full misses, fetches ONLY the missed hashes from upstream,
- *    caches confirmed txs with `block_height <= quorum_tip - 10` and
- *    `!in_pool` for 30 days, and reassembles the combined response in the
- *    caller's original order.
+ *  - Looks up each hash individually under `e<epoch>:tx:<hash>:<flags>`
+ *    (flags include `decode_as_json`, `prune`, AND `split`).
+ *  - Serves full hits from cache with zero upstream calls and honest
+ *    `mnr-verify: none` (tx blob Keccak-256 verification is not run at edge).
+ *  - On partial/full misses, fetches ONLY the missed hashes from an on-tip
+ *    operator node, passes daemon-side error responses (`status !== 'OK'`)
+ *    through unchanged, rejects unrequested hashes or misaligned parallel
+ *    arrays, caches confirmed txs with `block_height <= quorum_tip - 10`
+ *    and `!in_pool`, and reassembles in caller order.
  *
- * Returns `null` when the request is not eligible for batch splitting (e.g.
- * missing/empty `txs_hashes`, degraded/missing snapshot, or non-JSON body),
+ * Returns `null` when the request is not eligible for batch splitting,
  * letting the caller fall back to standard single-node dispatch.
  */
 export async function dispatchGetTransactionsBatch(opts: {
@@ -70,7 +80,7 @@ export async function dispatchGetTransactionsBatch(opts: {
   if (!Array.isArray(req.txs_hashes) || req.txs_hashes.length === 0) return null;
   const hashes: string[] = [];
   for (const h of req.txs_hashes) {
-    if (typeof h !== 'string' || !TX_HASH_RE.test(h)) return null;
+    if (typeof h !== 'string' || !HEX64_RE.test(h)) return null;
     hashes.push(h.toLowerCase());
   }
 
@@ -78,7 +88,8 @@ export async function dispatchGetTransactionsBatch(opts: {
   const safeHeight = snapshot.quorum_tip - TIP_SAFETY_DEPTH;
   const decodeAsJson = Boolean(req.decode_as_json);
   const prune = Boolean(req.prune);
-  const flagSuffix = `${decodeAsJson ? 1 : 0}:${prune ? 1 : 0}`;
+  const split = Boolean(req.split);
+  const flagSuffix = `${decodeAsJson ? 1 : 0}:${prune ? 1 : 0}:${split ? 1 : 0}`;
   const txKey = (hash: string) => cacheKey(epoch, 'tx', `${hash}:${flagSuffix}`);
 
   // 1. Check cache for every requested tx hash in parallel.
@@ -103,12 +114,13 @@ export async function dispatchGetTransactionsBatch(opts: {
   }
 
   // 2. All hashes cached → reassemble with zero upstream calls.
+  //    Honest mnr-verify: none because edge does not hash-verify tx blobs.
   if (misses.length === 0) {
     const payload = assembleTxResponse(hashes, cachedByHash, new Set(), decodeAsJson);
     return {
       response: jsonResponse(200, payload, {
         'mnr-cache': 'hit',
-        'mnr-verify': 'ok',
+        'mnr-verify': 'none',
       }),
       cacheHit: true,
       status: 200,
@@ -124,10 +136,10 @@ export async function dispatchGetTransactionsBatch(opts: {
     { method: 'POST', body: JSON.stringify(subBody), contentType: 'application/json' },
     timeoutMs,
   );
-  if (!outcome.response.ok) {
+  const passThroughUpstream = () => {
     const fh = new Headers(outcome.response.headers);
     fh.set('mnr-upstream', outcome.node.id);
-    fh.set('mnr-verify', outcome.verify);
+    fh.set('mnr-verify', 'none');
     if (outcome.retried) fh.set('mnr-failover', '1');
     return {
       response: new Response(outcome.response.body, {
@@ -138,47 +150,57 @@ export async function dispatchGetTransactionsBatch(opts: {
       cacheHit: false,
       status: outcome.response.status,
     };
-  }
+  };
+  if (!outcome.response.ok) return passThroughUpstream();
 
   let parsed: GetTxResponse;
   try {
     parsed = (await outcome.response.clone().json()) as GetTxResponse;
   } catch {
-    const fh = new Headers(outcome.response.headers);
-    fh.set('mnr-upstream', outcome.node.id);
-    fh.set('mnr-verify', outcome.verify);
-    return {
-      response: new Response(outcome.response.body, {
-        status: outcome.response.status,
-        statusText: outcome.response.statusText,
-        headers: fh,
-      }),
-      cacheHit: false,
-      status: outcome.response.status,
-    };
+    return passThroughUpstream();
   }
 
+  // monerod reports fatal request errors (e.g. "Too many transactions
+  // requested in restricted mode") as HTTP 200 with status !== "OK". Pass
+  // those through untouched instead of fabricating missed_tx.
+  if (!parsed || typeof parsed !== 'object' || parsed.error !== undefined || parsed.status !== 'OK') {
+    return passThroughUpstream();
+  }
+
+  const requestedMissSet = new Set(misses);
   const missedSet = new Set<string>(
-    Array.isArray(parsed.missed_tx) ? parsed.missed_tx.map((h) => h.toLowerCase()) : [],
+    Array.isArray(parsed.missed_tx)
+      ? parsed.missed_tx
+          .filter((h): h is string => typeof h === 'string' && requestedMissSet.has(h.toLowerCase()))
+          .map((h) => h.toLowerCase())
+      : [],
   );
-  const fetchedByHash = new Map<string, CachedTxRecord>();
   const txs = Array.isArray(parsed.txs) ? parsed.txs : [];
   const hexes = Array.isArray(parsed.txs_as_hex) ? parsed.txs_as_hex : [];
   const jsons = Array.isArray(parsed.txs_as_json) ? parsed.txs_as_json : [];
 
+  // Parallel array alignment check: if upstream returned mismatched parallel
+  // arrays, refuse to cache and pass the upstream body through untouched.
+  const arraysAligned =
+    (hexes.length === 0 || hexes.length === txs.length) &&
+    (jsons.length === 0 || jsons.length === txs.length);
+  if (!arraysAligned) return passThroughUpstream();
+
+  const fetchedByHash = new Map<string, CachedTxRecord>();
   for (let i = 0; i < txs.length; i++) {
     const tx = txs[i];
     const hash = typeof tx?.tx_hash === 'string' ? tx.tx_hash.toLowerCase() : null;
-    if (!hash) continue;
+    // Reject unrequested hashes so a faulty upstream cannot poison other keys.
+    if (!hash || !requestedMissSet.has(hash)) continue;
     const rec: CachedTxRecord = {
       tx,
-      ...(hexes[i] !== undefined ? { as_hex: hexes[i] } : {}),
-      ...(jsons[i] !== undefined ? { as_json: jsons[i] } : {}),
+      ...(hexes.length === txs.length ? { as_hex: hexes[i] } : {}),
+      ...(jsons.length === txs.length ? { as_json: jsons[i] } : {}),
     };
     fetchedByHash.set(hash, rec);
 
-    // Cache only confirmed txs below tip - 10 (never mempool / young txs).
-    const blockHeight = typeof tx.block_height === 'number' ? tx.block_height : null;
+    // Cache only confirmed txs with integer block_height <= safeHeight and !in_pool.
+    const blockHeight = typeof tx.block_height === 'number' && Number.isInteger(tx.block_height) ? tx.block_height : null;
     const inPool = tx.in_pool === true;
     if (!inPool && blockHeight !== null && blockHeight > 0 && blockHeight <= safeHeight) {
       const toCache = jsonResponse(200, rec, { 'cache-control': hitCacheControl() });
@@ -190,7 +212,7 @@ export async function dispatchGetTransactionsBatch(opts: {
   const payload = assembleTxResponse(hashes, merged, missedSet, decodeAsJson, parsed);
   const extraHeaders: Record<string, string> = {
     'mnr-upstream': outcome.node.id,
-    'mnr-verify': outcome.verify,
+    'mnr-verify': 'none',
   };
   if (cachedByHash.size > 0) extraHeaders['mnr-cache'] = 'partial';
   if (outcome.retried) extraHeaders['mnr-failover'] = '1';
@@ -238,9 +260,41 @@ function assembleTxResponse(
 }
 
 /**
+ * Validate a contiguous block header slice: exact expected length, monotonic
+ * heights `[expectedStart .. expectedEnd]`, well-formed 64-hex `hash` and
+ * `prev_hash` (when present on every entry), and strict `prev_hash` linkage
+ * across adjacent headers.
+ */
+function isContiguousHeaderSlice(
+  headers: unknown[],
+  expectedStart: number,
+  expectedEnd: number,
+): headers is BlockHeaderLike[] {
+  const expectedLen = expectedEnd - expectedStart + 1;
+  if (expectedLen <= 0 || headers.length !== expectedLen) return false;
+  let prevHash: string | null = null;
+  for (let i = 0; i < headers.length; i++) {
+    const h = headers[i] as BlockHeaderLike | null;
+    if (!h || typeof h !== 'object') return false;
+    if (h.height !== expectedStart + i) return false;
+    const hash = typeof h.hash === 'string' && HEX64_RE.test(h.hash) ? h.hash.toLowerCase() : null;
+    if (!hash) return false;
+    if (i > 0) {
+      const link = typeof h.prev_hash === 'string' && HEX64_RE.test(h.prev_hash) ? h.prev_hash.toLowerCase() : null;
+      if (!link || link !== prevHash) return false;
+    }
+    prevHash = hash;
+  }
+  return true;
+}
+
+/**
  * Split a `get_block_headers_range` request that straddles `quorum_tip - 10`
- * (plan §3.3): cache the immutable prefix `[start, safeHeight]` for 30 d,
- * fetch `[safeHeight + 1, end]` live uncached, and merge `headers`.
+ * (plan §3.3): validate & cache the immutable prefix `[start, safeHeight]`
+ * for 30 d, fetch `[safeHeight + 1, end]` live uncached (preferring the same
+ * upstream node), verify exact contiguity + `prev_hash` chain linkage across
+ * the split boundary, and merge `headers`. Falls back to `null` (single-node
+ * uncached pass-through) on any validation failure.
  */
 export async function dispatchSplitHeaderRange(opts: {
   env: Env;
@@ -257,19 +311,22 @@ export async function dispatchSplitHeaderRange(opts: {
   const { env, cache, snapshot, ranked, method, rpcId, bounds, timeoutMs, validate, waitUntil } = opts;
   if (snapshot.degraded || snapshot.quorum_tip === null) return null;
   const safeHeight = snapshot.quorum_tip - TIP_SAFETY_DEPTH;
-  if (!(bounds.start <= safeHeight && bounds.end > safeHeight)) return null;
+  if (!(bounds.start >= 0 && bounds.start <= safeHeight && bounds.end > safeHeight)) return null;
 
   const epoch = snapshot.epoch ?? 0;
   const immKey = cacheKey(epoch, method, `range:${bounds.start}:${safeHeight}`);
 
   // 1. Immutable prefix [start, safeHeight] — try cache first.
-  let immHeaders: unknown[] | null = null;
+  let immHeaders: BlockHeaderLike[] | null = null;
   let immCacheHit = false;
   const hit = await cache.match(immKey);
   if (hit) {
     try {
       const parsed = (await hit.json()) as { result?: { headers?: unknown[] } };
-      if (Array.isArray(parsed?.result?.headers)) {
+      if (
+        Array.isArray(parsed?.result?.headers) &&
+        isContiguousHeaderSlice(parsed.result.headers, bounds.start, safeHeight)
+      ) {
         immHeaders = parsed.result.headers;
         immCacheHit = true;
       }
@@ -278,8 +335,7 @@ export async function dispatchSplitHeaderRange(opts: {
     }
   }
 
-  let immVerify = immCacheHit ? 'ok' : 'none';
-  let immUpstream = '';
+  let immNode: NodeHealth | null = null;
   if (immHeaders === null) {
     const immReq = JSON.stringify({
       jsonrpc: '2.0',
@@ -301,10 +357,15 @@ export async function dispatchSplitHeaderRange(opts: {
         error?: unknown;
         result?: { headers?: unknown[] };
       };
-      if (parsed.error || !Array.isArray(parsed.result?.headers)) return null;
+      if (
+        parsed.error ||
+        !Array.isArray(parsed.result?.headers) ||
+        !isContiguousHeaderSlice(parsed.result.headers, bounds.start, safeHeight)
+      ) {
+        return null;
+      }
       immHeaders = parsed.result.headers;
-      immVerify = immRes.verify;
-      immUpstream = immRes.node.id;
+      immNode = immRes.node;
       const toCache = jsonResponse(200, parsed, { 'cache-control': hitCacheControl() });
       waitUntil(cache.put(immKey, toCache, { ttlSeconds: IMMUTABLE_TTL_SECS }).catch(() => undefined));
     } catch {
@@ -312,7 +373,11 @@ export async function dispatchSplitHeaderRange(opts: {
     }
   }
 
-  // 2. Live suffix [safeHeight + 1, end] — never cached.
+  // 2. Live suffix [safeHeight + 1, end] — prefer the same upstream node that
+  //    served the prefix (when fetched live) so both halves come from one chain.
+  const liveRanked = immNode
+    ? [immNode, ...ranked.filter((n) => n.id !== immNode!.id)]
+    : ranked;
   const liveReq = JSON.stringify({
     jsonrpc: '2.0',
     id: rpcId ?? 0,
@@ -321,25 +386,13 @@ export async function dispatchSplitHeaderRange(opts: {
   });
   const liveRes = await dispatchRead(
     env,
-    ranked,
+    liveRanked,
     '/json_rpc',
     { method: 'POST', body: liveReq, contentType: 'application/json' },
     timeoutMs,
     validate,
   );
-  if (!liveRes.response.ok) {
-    const fh = new Headers(liveRes.response.headers);
-    fh.set('mnr-upstream', liveRes.node.id);
-    fh.set('mnr-verify', liveRes.verify);
-    return {
-      response: new Response(liveRes.response.body, {
-        status: liveRes.response.status,
-        statusText: liveRes.response.statusText,
-        headers: fh,
-      }),
-      status: liveRes.response.status,
-    };
-  }
+  if (!liveRes.response.ok) return null;
 
   let liveParsed: { error?: unknown; result?: Record<string, unknown> };
   try {
@@ -350,14 +403,23 @@ export async function dispatchSplitHeaderRange(opts: {
   } catch {
     return null;
   }
-  if (liveParsed.error || !Array.isArray(liveParsed.result?.headers)) {
-    return {
-      response: jsonResponse(200, { ...liveParsed, id: rpcId ?? null }, {
-        'mnr-upstream': liveRes.node.id,
-        'mnr-verify': liveRes.verify,
-      }),
-      status: 200,
-    };
+  if (
+    liveParsed.error ||
+    !Array.isArray(liveParsed.result?.headers) ||
+    !isContiguousHeaderSlice(liveParsed.result.headers, safeHeight + 1, bounds.end)
+  ) {
+    return null;
+  }
+
+  // Boundary chain-linkage check: first live header must link directly to
+  // the last immutable prefix header's hash.
+  const prefixTailHash = String(immHeaders[immHeaders.length - 1]!.hash).toLowerCase();
+  const suffixHeadPrev =
+    typeof liveParsed.result.headers[0]!.prev_hash === 'string'
+      ? liveParsed.result.headers[0]!.prev_hash.toLowerCase()
+      : '';
+  if (!HEX64_RE.test(suffixHeadPrev) || suffixHeadPrev !== prefixTailHash) {
+    return null;
   }
 
   const mergedHeaders = [...immHeaders, ...liveParsed.result.headers];
@@ -370,8 +432,10 @@ export async function dispatchSplitHeaderRange(opts: {
     },
   };
   const extra: Record<string, string> = {
-    'mnr-upstream': liveRes.node.id || immUpstream,
-    'mnr-verify': liveRes.verify === 'ok' && immVerify === 'ok' ? 'ok' : liveRes.verify,
+    'mnr-upstream': liveRes.node.id,
+    // Suffix tip-hash validation (if bounds.end === quorum_tip) links back
+    // through prev_hash across the whole slice; otherwise keep 'none'.
+    'mnr-verify': liveRes.verify === 'ok' && bounds.end === snapshot.quorum_tip ? 'ok' : 'none',
   };
   if (immCacheHit) extra['mnr-cache'] = 'partial';
   if (liveRes.retried) extra['mnr-failover'] = '1';

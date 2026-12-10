@@ -11,3 +11,4 @@ dist/
 # node (services/billing, apps/edge)
 node_modules/
 .wrangler/
+services/billing/dist/

@@ -5,12 +5,12 @@
   "description": "mnr Stage 1 billing/provisioning service (plan §5): invoice API, view-only wallet-rpc adapter, XMR402 payment rail, tenant provisioning client",
   "type": "module",
   "license": "AGPL-3.0-only",
-  "engines": { "node": ">=22" },
+  "engines": { "node": ">=22.13" },
   "scripts": {
-    "start": "node src/server.ts",
+    "start": "node dist/server.js",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "build": "tsc"
+    "build": "tsc -p tsconfig.build.json"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

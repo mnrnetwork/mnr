@@ -1,6 +1,7 @@
 # {{ ansible_managed }}
 # View-only monero-wallet-rpc for mnr Stage 1 billing (plan §5).
 # Holds ONLY the view-only wallet file; spend key stays offline.
+# Loads isolated wallet.env (never billing.env / Cloudflare API secrets).
 [Unit]
 Description=Monero view-only wallet RPC (mnr Stage 1 billing)
 After=network-online.target
@@ -9,11 +10,12 @@ Wants=network-online.target
 [Service]
 User=mnr-billing
 Group=mnr-billing
-EnvironmentFile=/etc/mnr-billing/billing.env
+EnvironmentFile=/etc/mnr-billing/wallet.env
 ExecStart=/usr/local/bin/monero-wallet-rpc \
   --wallet-file /var/lib/mnr-billing/wallet/mnr-viewonly \
   --password-file /etc/mnr-billing/wallet.pass \
-  --daemon-address {{ billing_daemon_address | default('https://rpc.mnr.network') }} \
+  --daemon-address {{ billing_daemon_address | default('rpc.mnr.network:443') }} \
+  --daemon-login ${BILLING_DAEMON_LOGIN} \
   --rpc-bind-ip 127.0.0.1 \
   --rpc-bind-port {{ billing_wallet_rpc_port | default(18083) }} \
   --rpc-login ${WALLET_RPC_USER}:${WALLET_RPC_PASS} \

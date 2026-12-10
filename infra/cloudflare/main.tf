@@ -14,7 +14,9 @@ resource "cloudflare_zone_settings_override" "mnr" {
     min_tls_version          = "1.2"
     tls_1_3                  = "on"
     automatic_https_rewrites = "on"
-    security_level           = "medium"
+    # Keep managed/JS challenges off: stock Monero wallets cannot solve JS
+    # challenges on flagged IPs/ASNs (matches Bot Fight Mode OFF below).
+    security_level           = "essentially_off"
   }
 }
 
@@ -143,7 +145,27 @@ resource "cloudflare_zero_trust_access_policy" "billing_service_auth" {
   }
 }
 
-# ── Worker routes (public RPC + internal billing provisioning) ────────────────
+# ── Worker routes + proxied placeholder DNS (public RPC + internal billing) ───
+# Cloudflare Worker routes only intercept traffic for hostnames with a proxied
+# DNS record in the zone; `AAAA 100::` is Cloudflare's originless placeholder.
+
+resource "cloudflare_record" "public_rpc" {
+  zone_id = var.zone_id
+  name    = var.rpc_subdomain
+  type    = "AAAA"
+  content = "100::"
+  proxied = true
+  ttl     = 1
+}
+
+resource "cloudflare_record" "internal_rpc" {
+  zone_id = var.zone_id
+  name    = var.internal_rpc_subdomain
+  type    = "AAAA"
+  content = "100::"
+  proxied = true
+  ttl     = 1
+}
 
 resource "cloudflare_workers_route" "public_rpc" {
   zone_id     = var.zone_id

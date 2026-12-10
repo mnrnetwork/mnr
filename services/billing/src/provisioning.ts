@@ -35,8 +35,11 @@ export interface ProvisionCallRecord {
 export class MockProvisioner implements TenantProvisioner {
   readonly calls: ProvisionCallRecord[] = [];
   failWith: Error | null = null;
+  private readonly kvFirst: boolean;
   /** When true, records a KV-first ordering violation but still succeeds. */
-  constructor(private readonly kvFirst = true) {}
+  constructor(kvFirst = true) {
+    this.kvFirst = kvFirst;
+  }
 
   async provision(input: ProvisionInput): Promise<ProvisionResult> {
     const rec: ProvisionCallRecord = {
@@ -91,14 +94,20 @@ export interface TenantDOClient {
  *  colo"). Defaults to the write port (trivially same-colo) when only one
  *  transport exists. */
 export class CloudflareProvisioner implements TenantProvisioner {
+  private readonly kv: KVLike;
+  private readonly tenantDo: TenantDOClient;
+  private readonly rpcBaseUrl: string;
   private readonly readback: KVLike;
 
   constructor(
-    private readonly kv: KVLike,
-    private readonly tenantDo: TenantDOClient,
-    private readonly rpcBaseUrl: string,
+    kv: KVLike,
+    tenantDo: TenantDOClient,
+    rpcBaseUrl: string,
     readback?: KVLike,
   ) {
+    this.kv = kv;
+    this.tenantDo = tenantDo;
+    this.rpcBaseUrl = rpcBaseUrl;
     this.readback = readback ?? kv;
   }
 

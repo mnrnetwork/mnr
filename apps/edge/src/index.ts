@@ -74,21 +74,17 @@ export const quota = new QuotaLimiter();
 export const activeStreams = new Map<string, number>();
 const flight = new SingleFlight();
 
-/** Plan §3.3 / §7: max request body for non-stream RPC calls (1 MiB). */
+/** Plan §3.3 / §7: max request body for RPC calls (1 MiB, enforced streaming). */
 export const MAX_RPC_BODY_BYTES = 1_048_576;
 /** Plan §3.3: idle timeout between chunks on PASSTHROUGH-STREAM responses (15 s). */
 export const STREAM_IDLE_TIMEOUT_MS = 15_000;
+/** spec/verification.md §Streams: max bytes relayed on a single PASSTHROUGH-STREAM (1 GiB). */
+export const MAX_STREAM_BYTES = 1_073_741_824;
 
 const TX_BATCH_METHODS = new Set(['/get_transactions', '/gettransactions']);
-const OUTPUT_IMMUTABLE_METHODS = new Set(['get_output_distribution', 'get_output_histogram']);
-const STREAM_WIRE_PATHS = new Set([
-  '/get_blocks.bin',
-  '/getblocks.bin',
-  '/get_blocks_by_height.bin',
-  '/getblocks_by_height.bin',
-  '/get_hashes.bin',
-  '/gethashes.bin',
-]);
+// Only get_output_distribution accepts a bounded `to_height` safe below tip-10;
+// get_output_histogram depends on tip/unlock state and stays uncached.
+const OUTPUT_IMMUTABLE_METHODS = new Set(['get_output_distribution']);
 
 interface RpcBody {
   jsonrpc?: string;
@@ -106,6 +102,7 @@ export interface CtxLike {
     header(name: string): string | undefined;
     json<T = unknown>(): Promise<T>;
     arrayBuffer?(): Promise<ArrayBuffer>;
+    raw?: { body?: ReadableStream<Uint8Array> | null };
   };
   /**
    * Hono v5 exposes `executionCtx` (the getter throws when absent); keep the
@@ -135,16 +132,18 @@ function waitUntilFor(c: CtxLike, p: Promise<unknown>): void {
   p.catch(() => undefined);
 }
 
-/** Build the app (tests inject a cache store, clock, and stream idle timeout). */
+/** Build the app (tests inject a cache store, clock, and stream caps). */
 export function createApp(opts: {
   cache?: CacheStore;
   now?: () => number;
   streamIdleTimeoutMs?: number;
+  maxStreamBytes?: number;
 } = {}): Hono<{ Bindings: Env }> {
   const app = new Hono<{ Bindings: Env }>();
   const now = opts.now ?? (() => Date.now());
   const cache = opts.cache ?? defaultCacheStore();
   const streamIdleTimeoutMs = opts.streamIdleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
+  const maxStreamBytes = opts.maxStreamBytes ?? MAX_STREAM_BYTES;
 
   app.get('/healthz', async (c) => {
     const snap = await getSnapshot(c.env, now());
@@ -167,20 +166,20 @@ export function createApp(opts: {
   app.get('/kv/:key', (c) => handleInternalKvGet(c as unknown as CtxLike, c.req.param('key')));
 
   // /v1/<token>/<method> — path-token form (json_rpc and legacy paths)
-  app.all('/v1/:token/*', (c) => handle(c as unknown as CtxLike, now, cache, streamIdleTimeoutMs));
+  app.all('/v1/:token/*', (c) => handle(c as unknown as CtxLike, now, cache, streamIdleTimeoutMs, maxStreamBytes));
   // /v1/<token> — bare token path
-  app.all('/v1/:token', (c) => handle(c as unknown as CtxLike, now, cache, streamIdleTimeoutMs));
+  app.all('/v1/:token', (c) => handle(c as unknown as CtxLike, now, cache, streamIdleTimeoutMs, maxStreamBytes));
   // /v1/<method> — Basic/Digest auth form (no token in path)
-  app.all('/v1/*', (c) => handle(c as unknown as CtxLike, now, cache, streamIdleTimeoutMs));
+  app.all('/v1/*', (c) => handle(c as unknown as CtxLike, now, cache, streamIdleTimeoutMs, maxStreamBytes));
   // /<method> — bare root form for stock Monero wallets (`--daemon-login <tok>:x`)
-  app.all('/:method', (c) => handle(c as unknown as CtxLike, now, cache, streamIdleTimeoutMs));
+  app.all('/:method', (c) => handle(c as unknown as CtxLike, now, cache, streamIdleTimeoutMs, maxStreamBytes));
 
   return app;
 }
 
-/** 401 response carrying dual Digest + Basic WWW-Authenticate challenges. */
-function unauthorizedResponse(body: unknown): Response {
-  const headers = authChallengeHeaders();
+/** 401 response carrying a single WWW-Authenticate challenge (Digest or Basic). */
+function unauthorizedResponse(body: unknown, authorization: string | null): Response {
+  const headers = authChallengeHeaders(authorization);
   headers.set('content-type', 'application/json');
   headers.set('cache-control', 'no-store');
   return new Response(JSON.stringify(body), { status: 401, headers });
@@ -191,19 +190,21 @@ async function handle(
   nowFn: () => number,
   cache: CacheStore,
   streamIdleTimeoutMs: number,
+  maxStreamBytes: number,
 ): Promise<Response> {
   const url = new URL(c.req.url);
   const now = nowFn();
 
   // 1. Auth (plan §3.1: path token, HTTP Basic, or stock-wallet HTTP Digest)
-  const rawToken = extractToken(url, c.req.header('authorization') ?? null);
+  const authHeader = c.req.header('authorization') ?? null;
+  const rawToken = extractToken(url, authHeader);
   if (rawToken === null) {
-    return unauthorizedResponse(jsonRpcError(-32001, 'invalid token'));
+    return unauthorizedResponse(jsonRpcError(-32001, 'invalid token'), authHeader);
   }
   const auth = await authenticate(c.env, rawToken, now);
   if ('status' in auth) {
     return auth.status === 401
-      ? unauthorizedResponse(auth.body)
+      ? unauthorizedResponse(auth.body, authHeader)
       : jsonResponse(auth.status, auth.body);
   }
 
@@ -368,6 +369,7 @@ async function handle(
       auth,
       policy.method,
       streamIdleTimeoutMs,
+      maxStreamBytes,
     );
   }
 
@@ -745,14 +747,56 @@ interface MethodInfo {
   error?: Response;
 }
 
+/**
+ * Read a request body incrementally with a strict byte ceiling so an
+ * oversized upload aborts immediately without buffering >maxBytes in isolate
+ * memory. Returns `null` when the body exceeds `maxBytes`.
+ */
+async function readBoundedBody(c: CtxLike, maxBytes: number): Promise<ArrayBuffer | null> {
+  const stream = c.req.raw?.body;
+  if (stream) {
+    const reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            reader.cancel('request body too large').catch(() => undefined);
+            return null;
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged.buffer;
+  }
+  if (typeof c.req.arrayBuffer === 'function') {
+    const raw = await c.req.arrayBuffer();
+    return raw.byteLength > maxBytes ? null : raw;
+  }
+  return new ArrayBuffer(0);
+}
+
 async function extractMethod(c: CtxLike, segs: string[], afterToken: string[], pathHasToken: boolean): Promise<MethodInfo> {
   const last = afterToken[afterToken.length - 1] ?? '';
   if (last === 'json_rpc' || last === 'jsonrpc') {
     let body: RpcBody;
     try {
-      if (typeof c.req.arrayBuffer === 'function') {
-        const raw = await c.req.arrayBuffer();
-        if (raw.byteLength > MAX_RPC_BODY_BYTES) {
+      if (c.req.raw?.body || typeof c.req.arrayBuffer === 'function') {
+        const raw = await readBoundedBody(c, MAX_RPC_BODY_BYTES);
+        if (raw === null) {
           return {
             name: '',
             transport: 'json-rpc',
@@ -797,10 +841,9 @@ async function extractMethod(c: CtxLike, segs: string[], afterToken: string[], p
   }
   const wire = '/' + (afterToken[0] ?? '');
   const isBinary = wire.endsWith('.bin');
-  const isStreamPath = STREAM_WIRE_PATHS.has(wire);
-  if (typeof c.req.arrayBuffer === 'function') {
-    const raw = await c.req.arrayBuffer();
-    if (!isStreamPath && raw.byteLength > MAX_RPC_BODY_BYTES) {
+  if (c.req.raw?.body || typeof c.req.arrayBuffer === 'function') {
+    const raw = await readBoundedBody(c, MAX_RPC_BODY_BYTES);
+    if (raw === null) {
       return {
         name: wire,
         transport: 'legacy',
@@ -859,6 +902,7 @@ async function dispatchStream(
   auth: AuthResult,
   methodName: string,
   idleTimeoutMs: number,
+  maxStreamBytes: number,
 ): Promise<Response> {
   if (nodes.length === 0) {
     recordMetrics(c.env, { method: methodName, tenant_handle: handleOf(auth), outcome: 'error' });
@@ -910,7 +954,7 @@ async function dispatchStream(
           return new Response(null, { status: res.status, statusText: res.statusText, headers: outHeaders });
         }
         const upstreamBody = res.body;
-        const metered = meterStreamWithIdleTimeout(upstreamBody, idleTimeoutMs, release);
+        const metered = meterStreamWithIdleTimeout(upstreamBody, idleTimeoutMs, maxStreamBytes, release);
         return new Response(metered, {
           status: res.status,
           statusText: res.statusText,
@@ -928,12 +972,14 @@ async function dispatchStream(
 
 /**
  * Wrap a ReadableStream without buffering: count streamed bytes, enforce an
- * inter-chunk idle timeout (plan §3.3: 15 s), and invoke `onFinish` exactly
- * once on completion, error, idle timeout, or client cancel.
+ * inter-chunk idle timeout (plan §3.3: 15 s) AND a hard max byte cap (1 GiB,
+ * spec/verification.md §Streams), and invoke `onFinish` exactly once on
+ * completion, error, idle timeout, byte cap exceeded, or client cancel.
  */
 function meterStreamWithIdleTimeout(
   upstream: ReadableStream<Uint8Array>,
   idleTimeoutMs: number,
+  maxStreamBytes: number,
   onFinish: (bytes: number, outcome: 'miss' | 'error') => void,
 ): ReadableStream<Uint8Array> {
   const reader = upstream.getReader();
@@ -967,6 +1013,12 @@ function meterStreamWithIdleTimeout(
         }
         if (result.value) {
           bytes += result.value.byteLength;
+          if (bytes > maxStreamBytes) {
+            reader.cancel('stream byte cap exceeded').catch(() => undefined);
+            onFinish(bytes, 'error');
+            controller.error(new Error('stream byte cap exceeded'));
+            return;
+          }
           controller.enqueue(result.value);
         }
       } catch (err) {

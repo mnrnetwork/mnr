@@ -1096,7 +1096,18 @@ describe('immutable + SWR cache with epoch keys and the tip−10 rule', () => {
     const token = mint();
     const { env, kv } = makeEnv({ snapshot: snapshot({ epoch: 0, quorum_tip: 100 }) });
     await seedTenant(kv, token);
-    const nodes = stubNodes({ a: () => ({ jsonrpc: '2.0', id: 1, result: { headers: [] } }) });
+    const hexOf = (h: number) => h.toString(16).padStart(64, '0');
+    const nodes = stubNodes({
+      a: (body) => {
+        const s = body?.params?.start_height ?? 0;
+        const e = body?.params?.end_height ?? s;
+        const headers = [];
+        for (let h = s; h <= e; h++) {
+          headers.push({ height: h, hash: hexOf(h), prev_hash: hexOf(Math.max(0, h - 1)) });
+        }
+        return { jsonrpc: '2.0', id: 1, result: { headers } };
+      },
+    });
     const cache = new MemoryCache();
     const app = createApp({ cache, now });
     const c = makeCtx();
