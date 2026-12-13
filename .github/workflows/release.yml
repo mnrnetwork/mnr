@@ -53,7 +53,7 @@ jobs:
           cat *.sha256 > SHA256SUMS
           rm -f *.sha256
           cat SHA256SUMS
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/*.tar.gz
