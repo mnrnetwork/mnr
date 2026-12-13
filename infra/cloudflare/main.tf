@@ -1,7 +1,9 @@
 locals {
-  node_ids          = toset(["a", "b", "c"])
-  public_rpc_host   = "${var.rpc_subdomain}.${var.domain}"
-  internal_rpc_host = "${var.internal_rpc_subdomain}.${var.domain}"
+  node_ids            = toset(["a", "b", "c"])
+  stage_rpc_host      = "${var.stage_rpc_subdomain}.${var.domain}"
+  production_rpc_host = "${var.rpc_subdomain}.${var.domain}"
+  internal_rpc_host   = "${var.internal_rpc_subdomain}.${var.domain}"
+  public_hosts_expr   = "http.host in {\"${local.stage_rpc_host}\" \"${local.production_rpc_host}\"}"
 }
 
 # ── Zone TLS & transport baseline (plan §4) ───────────────────────────────────
@@ -14,7 +16,7 @@ resource "cloudflare_zone_settings_override" "mnr" {
     min_tls_version          = "1.2"
     tls_1_3                  = "on"
     automatic_https_rewrites = "on"
-    # Keep medium protection for the marketing site; rpc.<domain> skips
+    # Keep medium protection for the marketing site; stage.rpc and rpc skip
     # managed/JS challenges via the wallet-safe WAF skip rule below.
     security_level           = "medium"
   }
@@ -97,12 +99,12 @@ resource "cloudflare_zero_trust_access_service_token" "gateway_to_nodes" {
 }
 
 resource "cloudflare_zero_trust_access_application" "node" {
-  for_each                 = local.node_ids
-  account_id               = var.account_id
-  name                     = "mnr-node-${each.key}"
-  domain                   = "node-${each.key}.${var.nodes_internal_zone}"
-  type                     = "self_hosted"
-  session_duration         = "24h"
+  for_each                  = local.node_ids
+  account_id                = var.account_id
+  name                      = "mnr-node-${each.key}"
+  domain                    = "node-${each.key}.${var.nodes_internal_zone}"
+  type                      = "self_hosted"
+  session_duration          = "24h"
   auto_redirect_to_identity = false
 }
 
@@ -145,13 +147,16 @@ resource "cloudflare_zero_trust_access_policy" "billing_service_auth" {
   }
 }
 
-# ── Worker routes + proxied placeholder DNS (public RPC + internal billing) ───
-# Cloudflare Worker routes only intercept traffic for hostnames with a proxied
-# DNS record in the zone; `AAAA 100::` is Cloudflare's originless placeholder.
+# ── Parallel-stack staging DNS & Worker routes (zero impact on Stage 0) ───────
+# `stage.rpc.<domain>` and `internal.rpc.<domain>` are brand-new hostnames with
+# originless `AAAA 100::` placeholder records. The live Stage 0 proxied A record
+# for `rpc.<domain>` is intentionally NOT managed here so Stage 0 stays warm
+# underneath; flipping `enable_production_cutover` attaches/detaches the Worker
+# route on top of that proxied A record for instant, zero-DNS-lag rollback.
 
-resource "cloudflare_record" "public_rpc" {
+resource "cloudflare_record" "stage_rpc" {
   zone_id = var.zone_id
-  name    = var.rpc_subdomain
+  name    = var.stage_rpc_subdomain
   type    = "AAAA"
   content = "100::"
   proxied = true
@@ -167,9 +172,9 @@ resource "cloudflare_record" "internal_rpc" {
   ttl     = 1
 }
 
-resource "cloudflare_workers_route" "public_rpc" {
+resource "cloudflare_workers_route" "stage_rpc" {
   zone_id     = var.zone_id
-  pattern     = "${local.public_rpc_host}/*"
+  pattern     = "${local.stage_rpc_host}/*"
   script_name = var.worker_script_name
 }
 
@@ -179,9 +184,19 @@ resource "cloudflare_workers_route" "internal_rpc" {
   script_name = var.worker_script_name
 }
 
+# Production cutover route — gated OFF by default until the parallel stack has
+# passed all staging checks and Stage 0 relay.db token hashes are seeded in KV.
+resource "cloudflare_workers_route" "production_rpc" {
+  count       = var.enable_production_cutover ? 1 : 0
+  zone_id     = var.zone_id
+  pattern     = "${local.production_rpc_host}/*"
+  script_name = var.worker_script_name
+}
+
 # ── WAF baseline (wallet-safe: block invalid HTTP verbs, never JS challenge) ──
 
 resource "cloudflare_ruleset" "waf_baseline" {
+  count       = var.manage_waf_ruleset ? 1 : 0
   zone_id     = var.zone_id
   name        = "mnr-rpc-waf-baseline"
   description = "Wallet-safe RPC method/verb filter; no JS challenges or Bot Fight Mode."
@@ -190,9 +205,9 @@ resource "cloudflare_ruleset" "waf_baseline" {
 
   rules {
     action      = "skip"
-    description = "Skip security-level / browser-integrity JS challenges on rpc.<domain> for stock Monero wallets"
+    description = "Skip security-level / browser-integrity JS challenges on stage.rpc and rpc for stock Monero wallets"
     enabled     = true
-    expression  = "(http.host eq \"${local.public_rpc_host}\")"
+    expression  = "(${local.public_hosts_expr})"
     action_parameters {
       products = ["securityLevel", "bic"]
     }
@@ -200,15 +215,15 @@ resource "cloudflare_ruleset" "waf_baseline" {
 
   rules {
     action      = "block"
-    description = "Block non-GET/POST/HEAD/OPTIONS verbs on rpc gateway"
+    description = "Block non-GET/POST/HEAD/OPTIONS verbs on public RPC gateway hostnames"
     enabled     = true
-    expression  = "(http.host eq \"${local.public_rpc_host}\" and not http.request.method in {\"GET\" \"POST\" \"HEAD\" \"OPTIONS\"})"
+    expression  = "(${local.public_hosts_expr} and not http.request.method in {\"GET\" \"POST\" \"HEAD\" \"OPTIONS\"})"
   }
 
   rules {
     action      = "block"
-    description = "Block direct access to internal provisioning paths on public RPC host"
+    description = "Block direct access to internal provisioning paths on public RPC hostnames"
     enabled     = true
-    expression  = "(http.host eq \"${local.public_rpc_host}\" and (http.request.uri.path eq \"/provision\" or starts_with(http.request.uri.path, \"/kv/\")))"
+    expression  = "(${local.public_hosts_expr} and (http.request.uri.path eq \"/provision\" or starts_with(http.request.uri.path, \"/kv/\")))"
   }
 }

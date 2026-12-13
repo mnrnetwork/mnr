@@ -131,6 +131,7 @@ jobs:
           node --check tests/integration/fixture-node.mjs
           node --check tests/chaos/delay-proxy.mjs
           node --check tests/chaos/fork-sim.mjs
+          node --check tools/migrate-stage0-tokens.mjs
       - name: stagenet compose file is valid (compose v2)
         run: docker compose -f tests/docker/docker-compose.stagenet.yml config --quiet
       - name: dependency audit (high) — apps/edge

@@ -1156,14 +1156,21 @@ async function verifyServiceBearer(env: Env, authorization: string | null): Prom
 
 /**
  * Defense-in-depth host gate for internal billing routes (`/provision`, `/kv/:key`):
- * WAF blocks these paths on `rpc.*`, and the Worker also refuses them on public
- * `rpc.*` hosts (or any host != `INTERNAL_API_HOST` when explicitly configured).
+ * WAF blocks these paths on public RPC hosts, and the Worker also refuses any
+ * host unless it matches `INTERNAL_API_HOST` (when set) or is an `internal.*`
+ * / local test host — blocking both `rpc.*` and `stage.rpc.*` by default.
  */
 function isInternalRouteHostAllowed(c: CtxLike): boolean {
   const host = new URL(c.req.url).hostname.toLowerCase();
   const configured = c.env.INTERNAL_API_HOST?.trim().toLowerCase();
   if (configured) return host === configured;
-  return !host.startsWith('rpc.');
+  return (
+    host.startsWith('internal.') ||
+    host === '127.0.0.1' ||
+    host === 'localhost' ||
+    host === 'gw.test' ||
+    host === 'edge.test'
+  );
 }
 
 /** POST /provision — internal billing route forwarding to TenantDO (plan §5). */

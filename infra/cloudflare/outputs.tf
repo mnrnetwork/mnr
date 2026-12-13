@@ -8,6 +8,21 @@ output "r2_bucket_name" {
   description = "R2 bucket for nightly LMDB snapshots (infra/ansible monero_backup_r2_bucket)."
 }
 
+output "stage_rpc_url" {
+  value       = "https://${local.stage_rpc_host}"
+  description = "Parallel Stage 1 staging endpoint for pre-cutover wallet, billing, and load verification."
+}
+
+output "internal_rpc_url" {
+  value       = "https://${local.internal_rpc_host}"
+  description = "Access-protected internal Worker URL for services/billing (EDGE_INTERNAL_URL)."
+}
+
+output "production_cutover_enabled" {
+  value       = var.enable_production_cutover
+  description = "True once rpc.<domain>/* Worker route is attached over the Stage 0 relay."
+}
+
 output "tunnel_ids" {
   value       = { for k, t in cloudflare_zero_trust_tunnel_cloudflared.node : k => t.id }
   description = "Tunnel IDs for node-a, node-b, node-c."

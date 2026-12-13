@@ -3,8 +3,16 @@ cloudflare_api_token = "REPLACE_WITH_SCOPED_CF_API_TOKEN"
 account_id           = "REPLACE_WITH_CF_ACCOUNT_ID"
 zone_id              = "REPLACE_WITH_CF_ZONE_ID"
 domain               = "mnr.network"
-rpc_subdomain        = "rpc"
-internal_rpc_subdomain = "internal.rpc"
-nodes_internal_zone  = "nodes.mnr.network"
-worker_script_name   = "gateway-edge"
-r2_location          = "WEUR"
+
+# Parallel-stack rollout: Stage 1 earns rpc.<domain> on stage.rpc.<domain> first.
+# Leave enable_production_cutover = false until staging checks pass and Stage 0
+# relay.db token hashes have been migrated into MNR_KV.
+stage_rpc_subdomain       = "stage.rpc"
+rpc_subdomain             = "rpc"
+internal_rpc_subdomain    = "internal.rpc"
+enable_production_cutover = false
+manage_waf_ruleset        = true
+
+nodes_internal_zone = "nodes.mnr.network"
+worker_script_name  = "gateway-edge"
+r2_location         = "WEUR"

@@ -20,16 +20,34 @@ variable "domain" {
   description = "Root DNS zone managed in Cloudflare."
 }
 
+variable "stage_rpc_subdomain" {
+  type        = string
+  default     = "stage.rpc"
+  description = "Parallel Stage 1 staging hostname prefix (stage.rpc.<domain>) used to earn the production hostname with zero impact on Stage 0."
+}
+
 variable "rpc_subdomain" {
   type        = string
   default     = "rpc"
-  description = "Public RPC gateway hostname prefix (rpc.<domain>)."
+  description = "Production RPC gateway hostname prefix (rpc.<domain>). Only attached when enable_production_cutover = true."
 }
 
 variable "internal_rpc_subdomain" {
   type        = string
   default     = "internal.rpc"
   description = "Access-protected internal Worker hostname for billing /provision and /kv/:key."
+}
+
+variable "enable_production_cutover" {
+  type        = bool
+  default     = false
+  description = "Cutover toggle: false keeps rpc.<domain> untouched on Stage 0; true attaches the Worker route on top of the existing proxied A record (instant rollback by flipping back to false)."
+}
+
+variable "manage_waf_ruleset" {
+  type        = bool
+  default     = true
+  description = "Manage the zone custom WAF ruleset. Set false (or import the existing phase=http_request_firewall_custom ruleset) if the zone already has dashboard WAF rules."
 }
 
 variable "nodes_internal_zone" {

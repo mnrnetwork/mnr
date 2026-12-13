@@ -652,6 +652,17 @@ describe('Stage 1 hardening: streaming 1 MiB cap, stream concurrency, byte meter
     );
     expect(pubProv.status).toBe(404);
 
+    // Parallel staging public host must also refuse /provision
+    const stageProv = await app.fetch(
+      new Request('https://stage.rpc.mnr.network/provision', {
+        method: 'POST',
+        headers: { authorization: 'Bearer secret-svc-tok' },
+        body: JSON.stringify({ tenant_id: 't1', tier: 'pro', token_hash: 'a'.repeat(64), valid_until: T0 + 1000 }),
+      }),
+      env,
+    );
+    expect(stageProv.status).toBe(404);
+
     const pubKv = await app.fetch(
       new Request(`https://rpc.mnr.network/kv/tok:${'a'.repeat(64)}`, {
         method: 'GET',
@@ -701,5 +712,9 @@ describe('CI parity: wrangler.toml TIERS + script name match DEFAULT_TIERS, Ops 
     expect(tfDefault).toBe(wName);
     expect(wranglerText).toContain('workers_dev = false');
     expect(wranglerText).toContain('preview_urls = false');
+
+    // Parallel-stack rollout safety: production cutover must default to false
+    const cutoverBlock = tfVarsText.match(/variable\s+"enable_production_cutover"\s*\{[^}]*\}/s)?.[0] ?? '';
+    expect(cutoverBlock).toMatch(/default\s*=\s*false/);
   });
 });
