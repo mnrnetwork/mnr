@@ -1,28 +1,39 @@
 #!/usr/bin/env node
 /**
- * Stage 0 (relay.db) -> Stage 1 (MNR_KV + TenantDO) token-hash migration tool.
+ * Stage 0 (relay.db) -> Stage 1 (MNR_KV + TenantDO + billing.sqlite) migration tool.
  *
  * Reads Stage 0's SQLite `tokens` table (`crates/relay/src/store.rs`) in
- * READ-ONLY mode and migrates active SHA-256 token hashes into Stage 1's
- * Cloudflare Workers KV + TenantDO using the exact KV-first -> /provision ->
- * same-colo /kv/:key read-back sequence.
+ * READ-ONLY mode and migrates:
+ *   1. Active SHA-256 token hashes -> Cloudflare KV + TenantDO (`/provision`)
+ *      followed by a bulk same-colo `/kv/:key` read-back pass with backoff up
+ *      to 65 s (covering KV's <=60 s global propagation window).
+ *   2. Active tenants AND expired Pro tenants -> Stage 1 `billing.sqlite`
+ *      (`--billing-db`), so pre-cutover paying customers can renew via
+ *      `POST /v1/invoices {"renew": "<sha256>"}` (Stage 1 mints a fresh
+ *      subaddress on its own view-only wallet).
+ *
+ * Suspended Stage 0 tokens are intentionally NOT migrated so KV and TenantDO
+ * can never disagree on status.
  *
  * Security / privacy guarantees:
  *  - Raw tokens are NEVER needed and NEVER exist in `relay.db`.
- *  - Output logs only the 8-char hash prefix (`sha256[:8]`), never full hashes
- *    or credentials.
+ *  - Output logs only the 8-char hash prefix (`sha256[:8]`), never full hashes,
+ *    credentials, or upstream response bodies.
  *  - Dry-run is the DEFAULT; you must pass `--apply` to write anything.
  *
  * Usage:
- *   # 1. Dry-run (default, zero network calls):
+ *   # 1. Dry-run (default, zero writes):
  *   node tools/migrate-stage0-tokens.mjs --db /path/to/relay.db
  *
- *   # 2. Apply to Stage 1 parallel stack (env vars required):
+ *   # 2. Apply to Stage 1 edge + billing.sqlite:
  *   CF_API_TOKEN=... CF_ACCOUNT_ID=... CF_KV_NAMESPACE_ID=... \
  *   EDGE_INTERNAL_URL=https://internal.rpc.mnr.network \
  *   EDGE_SERVICE_TOKEN=... \
  *   CF_ACCESS_CLIENT_ID=... CF_ACCESS_CLIENT_SECRET=... \
- *     node tools/migrate-stage0-tokens.mjs --db /path/to/relay.db --apply
+ *     node tools/migrate-stage0-tokens.mjs \
+ *       --db /path/to/relay.db \
+ *       --billing-db /var/lib/mnr-billing/billing.sqlite \
+ *       --apply
  */
 
 import { DatabaseSync } from "node:sqlite";
@@ -31,6 +42,21 @@ import { pathToFileURL } from "node:url";
 
 const VALID_TIERS = new Set(["free", "pro", "business", "sovereign"]);
 const DEFAULT_NULL_VALID_DAYS = 3650; // ~10 years for Stage 0 tokens with valid_until IS NULL
+
+const BILLING_TENANTS_DDL = `
+CREATE TABLE IF NOT EXISTS tenants (
+  id TEXT PRIMARY KEY,
+  token_hash TEXT NOT NULL,
+  tier TEXT NOT NULL,
+  valid_until INTEGER,
+  status TEXT NOT NULL,
+  subaddress TEXT,
+  subaddr_index INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tenants_hash ON tenants(token_hash);
+`;
 
 function blobToHex64(val) {
   if (val == null) return null;
@@ -45,14 +71,13 @@ function blobToHex64(val) {
 }
 
 /**
- * Inspect Stage 0 `relay.db` (read-only) and build the exact Stage 1 KV +
- * TenantDO migration plan without making any network calls.
+ * Inspect Stage 0 `relay.db` (read-only) and build the exact Stage 1 KV,
+ * TenantDO, and billing.sqlite migration plan without making any writes.
  */
 export function planStage0Migration(dbPath, opts = {}) {
   const nowSecs = opts.nowSecs ?? Math.floor(Date.now() / 1000);
   const nullValidDays = opts.nullValidDays ?? DEFAULT_NULL_VALID_DAYS;
-  const includeSuspended = Boolean(opts.includeSuspended);
-  const nullValidUntilMs = (nowSecs + nullValidDays * 86_400) * 1000;
+  const nullValidUntilSecs = nowSecs + nullValidDays * 86_400;
 
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
@@ -66,6 +91,7 @@ export function planStage0Migration(dbPath, opts = {}) {
 
     const primary = [];
     const grace = [];
+    const billingTenants = [];
     const skipped = { suspended: 0, expired: 0, invalid: 0 };
 
     for (const row of rows) {
@@ -77,28 +103,63 @@ export function planStage0Migration(dbPath, opts = {}) {
         continue;
       }
 
-      if (status === "suspended" && !includeSuspended) {
+      // Never migrate suspended rows (keeps KV and TenantDO strictly aligned).
+      if (status === "suspended") {
         skipped.suspended += 1;
         continue;
       }
 
+      const tenantId = `s0_${row.id}`;
+      const createdAtSecs = Number.isFinite(Number(row.created_at)) ? Math.floor(Number(row.created_at)) : nowSecs;
       const rawValidUntil = row.valid_until == null ? null : Number(row.valid_until);
-      if (rawValidUntil !== null && (!Number.isFinite(rawValidUntil) || rawValidUntil <= nowSecs)) {
-        skipped.expired += 1;
+      if (rawValidUntil !== null && !Number.isFinite(rawValidUntil)) {
+        skipped.invalid += 1;
         continue;
       }
 
-      const tenantId = `s0_${row.id}`;
-      const validUntilMs = rawValidUntil === null ? nullValidUntilMs : Math.floor(rawValidUntil) * 1000;
+      const isExpired = rawValidUntil !== null && rawValidUntil <= nowSecs;
+      if (isExpired) {
+        skipped.expired += 1;
+        // Expired Pro tenants still get a billing.sqlite record so they can
+        // renew via POST /v1/invoices {"renew": "<sha256>"}, without being
+        // seeded as active in edge KV.
+        if (tier === "pro") {
+          billingTenants.push({
+            id: tenantId,
+            token_hash: hash,
+            tier,
+            valid_until: Math.floor(rawValidUntil),
+            status: "active",
+            created_at: createdAtSecs,
+            updated_at: nowSecs,
+            expired_in_stage0: true,
+          });
+        }
+        continue;
+      }
+
+      const validUntilSecs = rawValidUntil === null ? nullValidUntilSecs : Math.floor(rawValidUntil);
+      const validUntilMs = validUntilSecs * 1000;
 
       primary.push({
         kvKey: `tok:${hash}`,
         tenant_id: tenantId,
         tier,
-        status,
+        status: "active",
         valid_until: validUntilMs,
         token_hash: hash,
         had_null_valid_until: rawValidUntil === null,
+      });
+
+      billingTenants.push({
+        id: tenantId,
+        token_hash: hash,
+        tier,
+        valid_until: validUntilSecs,
+        status: "active",
+        created_at: createdAtSecs,
+        updated_at: nowSecs,
+        expired_in_stage0: false,
       });
 
       // Preserve any active 24 h rotation grace window so in-flight wallet rotations survive cutover.
@@ -109,7 +170,7 @@ export function planStage0Migration(dbPath, opts = {}) {
           kvKey: `tok:${prevHash}`,
           tenant_id: tenantId,
           tier,
-          status,
+          status: "active",
           valid_until: validUntilMs,
           token_hash: prevHash,
           grace_until: Math.floor(prevGraceSecs) * 1000,
@@ -121,6 +182,7 @@ export function planStage0Migration(dbPath, opts = {}) {
       totalRows: rows.length,
       primary,
       grace,
+      billingTenants,
       skipped,
     };
   } finally {
@@ -128,21 +190,46 @@ export function planStage0Migration(dbPath, opts = {}) {
   }
 }
 
-async function assertOk(res, label) {
-  if (res.ok) return;
-  let detail = `HTTP ${res.status}`;
+/**
+ * Upsert migrated tenants into Stage 1 `billing.sqlite` (subaddress left NULL
+ * so renewal mints a fresh subaddress on Stage 1's own view-only wallet).
+ * Idempotent across re-runs.
+ */
+export function seedBillingSqlite(plan, billingDbPath) {
+  const db = new DatabaseSync(billingDbPath);
   try {
-    const text = await res.text();
-    if (text) detail += `: ${text.slice(0, 200)}`;
-  } catch {
-    /* keep status-only */
+    db.exec(BILLING_TENANTS_DDL);
+    const stmt = db.prepare(`
+      INSERT INTO tenants (id, token_hash, tier, valid_until, status, subaddress, subaddr_index, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        token_hash = excluded.token_hash,
+        tier = excluded.tier,
+        valid_until = excluded.valid_until,
+        status = excluded.status,
+        updated_at = excluded.updated_at
+    `);
+    let upserted = 0;
+    for (const t of plan.billingTenants) {
+      stmt.run(t.id, t.token_hash, t.tier, t.valid_until, t.status, t.created_at, t.updated_at);
+      upserted += 1;
+    }
+    return { upserted };
+  } finally {
+    db.close();
   }
-  throw new Error(`${label} failed (${detail})`);
+}
+
+function assertOk(res, label) {
+  if (res.ok) return;
+  // Status-only detail: never echo Cloudflare error bodies (may contain account/namespace IDs).
+  throw new Error(`${label} failed (HTTP ${res.status})`);
 }
 
 /**
  * Execute a migration plan against Cloudflare KV REST API + Stage 1 edge
- * internal routes (`/provision` and `/kv/:key` same-colo read-back).
+ * internal routes (`/provision` and bulk `/kv/:key` same-colo read-back with
+ * backoff covering Cloudflare KV's <=60 s global propagation window).
  */
 export async function applyStage0Migration(plan, cfg) {
   const fetchImpl = cfg.fetchImpl ?? globalThis.fetch;
@@ -171,7 +258,7 @@ export async function applyStage0Migration(plan, cfg) {
     `/storage/kv/namespaces/${encodeURIComponent(cfg.cfKvNamespaceId)}` +
     `/values/${encodeURIComponent(key)}`;
 
-  async function kvPutAndVerify(entry, callProvision) {
+  async function writeEntry(entry, callProvision) {
     const record = {
       tenant_id: entry.tenant_id,
       tier: entry.tier,
@@ -190,7 +277,7 @@ export async function applyStage0Migration(plan, cfg) {
       },
       body: JSON.stringify(record),
     });
-    await assertOk(putRes, `KV put ${entry.tenant_id}`);
+    assertOk(putRes, `KV put ${entry.tenant_id}`);
 
     // 2. TenantDO /provision for primary records
     if (callProvision) {
@@ -204,14 +291,15 @@ export async function applyStage0Migration(plan, cfg) {
           valid_until: entry.valid_until,
         }),
       });
-      await assertOk(provRes, `TenantDO provision ${entry.tenant_id}`);
+      assertOk(provRes, `TenantDO provision ${entry.tenant_id}`);
     }
+  }
 
-    // 3. Same-colo KV read-back verification (retry briefly for propagation)
-    const maxAttempts = cfg.readbackAttempts ?? 5;
-    const delayMs = cfg.readbackDelayMs ?? 1000;
-    let verified = false;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  async function verifyEntryReadback(entry) {
+    // Exponential backoff across up to ~65 s to accommodate global KV propagation.
+    const schedule = cfg.readbackBackoffMs ?? [1000, 2000, 4000, 8000, 15000, 15000, 20000];
+    const maxAttempts = schedule.length + 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const getRes = await fetchImpl(`${edgeBase}/kv/${encodeURIComponent(entry.kvKey)}`, {
         method: "GET",
         headers: internalHeaders(),
@@ -225,30 +313,31 @@ export async function applyStage0Migration(plan, cfg) {
             seen.token_hash === entry.token_hash &&
             seen.valid_until === entry.valid_until
           ) {
-            verified = true;
-            break;
+            return true;
           }
         } catch {
           /* retry */
         }
       }
-      if (attempt < maxAttempts && delayMs > 0) {
-        await new Promise((r) => setTimeout(r, delayMs));
+      if (attempt < schedule.length && schedule[attempt] > 0) {
+        await new Promise((r) => setTimeout(r, schedule[attempt]));
       }
     }
-    if (!verified) {
-      throw new Error(`same-colo read-back mismatch/missing for ${entry.tenant_id} (${entry.token_hash.slice(0, 8)})`);
-    }
+    return false;
   }
 
   let migratedPrimary = 0;
   let migratedGrace = 0;
+  const writtenEntries = [];
   const errors = [];
 
+  // Pass 1: write all KV records + TenantDO provisions first so propagation
+  // overlaps across the batch rather than blocking per-row.
   for (const entry of plan.primary) {
     try {
-      await kvPutAndVerify(entry, true);
+      await writeEntry(entry, true);
       migratedPrimary += 1;
+      writtenEntries.push(entry);
     } catch (err) {
       errors.push({ tenant_id: entry.tenant_id, handle: entry.token_hash.slice(0, 8), error: String(err) });
     }
@@ -256,14 +345,37 @@ export async function applyStage0Migration(plan, cfg) {
 
   for (const entry of plan.grace) {
     try {
-      await kvPutAndVerify(entry, false);
+      await writeEntry(entry, false);
       migratedGrace += 1;
+      writtenEntries.push(entry);
     } catch (err) {
       errors.push({ tenant_id: entry.tenant_id, handle: entry.token_hash.slice(0, 8), error: String(err) });
     }
   }
 
-  return { migratedPrimary, migratedGrace, errors };
+  // Pass 2: bulk same-colo read-back verification (unless skipped)
+  let verifiedReadback = 0;
+  if (!cfg.skipReadback) {
+    for (const entry of writtenEntries) {
+      const ok = await verifyEntryReadback(entry);
+      if (ok) {
+        verifiedReadback += 1;
+      } else {
+        errors.push({
+          tenant_id: entry.tenant_id,
+          handle: entry.token_hash.slice(0, 8),
+          error: `same-colo read-back did not converge within backoff window`,
+        });
+      }
+    }
+  }
+
+  let billingUpserted = 0;
+  if (cfg.billingDbPath) {
+    billingUpserted = seedBillingSqlite(plan, cfg.billingDbPath).upserted;
+  }
+
+  return { migratedPrimary, migratedGrace, verifiedReadback, billingUpserted, errors };
 }
 
 function requireEnv(name) {
@@ -276,15 +388,18 @@ async function main() {
   const { values } = parseArgs({
     options: {
       db: { type: "string" },
+      "billing-db": { type: "string" },
       apply: { type: "boolean", default: false },
-      "include-suspended": { type: "boolean", default: false },
+      "skip-readback": { type: "boolean", default: false },
       "null-valid-days": { type: "string", default: String(DEFAULT_NULL_VALID_DAYS) },
     },
     strict: true,
   });
 
   if (!values.db) {
-    process.stderr.write("Usage: node tools/migrate-stage0-tokens.mjs --db <path/to/relay.db> [--apply] [--include-suspended] [--null-valid-days 3650]\n");
+    process.stderr.write(
+      "Usage: node tools/migrate-stage0-tokens.mjs --db <path/to/relay.db> [--billing-db <path/to/billing.sqlite>] [--apply] [--skip-readback] [--null-valid-days 3650]\n",
+    );
     process.exit(2);
   }
 
@@ -293,29 +408,33 @@ async function main() {
     throw new Error("--null-valid-days must be a positive number");
   }
 
-  const plan = planStage0Migration(values.db, {
-    includeSuspended: values["include-suspended"],
-    nullValidDays,
-  });
+  const plan = planStage0Migration(values.db, { nullValidDays });
 
   process.stdout.write(
     `Stage 0 relay.db scan: total=${plan.totalRows}, primary=${plan.primary.length}, grace=${plan.grace.length}, ` +
-      `skipped(suspended=${plan.skipped.suspended}, expired=${plan.skipped.expired}, invalid=${plan.skipped.invalid})\n`,
+      `billing_tenants=${plan.billingTenants.length}, skipped(suspended=${plan.skipped.suspended}, expired=${plan.skipped.expired}, invalid=${plan.skipped.invalid})\n`,
   );
 
   for (const e of plan.primary) {
     const exp = new Date(e.valid_until).toISOString();
     const note = e.had_null_valid_until ? " (was NULL in Stage 0)" : "";
-    process.stdout.write(`  [primary] ${e.tenant_id} handle=${e.token_hash.slice(0, 8)} tier=${e.tier} status=${e.status} valid_until=${exp}${note}\n`);
+    process.stdout.write(
+      `  [primary] ${e.tenant_id} handle=${e.token_hash.slice(0, 8)} tier=${e.tier} valid_until=${exp}${note}\n`,
+    );
   }
   for (const e of plan.grace) {
     process.stdout.write(
       `  [grace]   ${e.tenant_id} handle=${e.token_hash.slice(0, 8)} grace_until=${new Date(e.grace_until).toISOString()}\n`,
     );
   }
+  for (const b of plan.billingTenants.filter((t) => t.expired_in_stage0)) {
+    process.stdout.write(
+      `  [billing-renew-only] ${b.id} handle=${b.token_hash.slice(0, 8)} tier=${b.tier} expired_at=${new Date(b.valid_until * 1000).toISOString()}\n`,
+    );
+  }
 
   if (!values.apply) {
-    process.stdout.write("Dry-run complete (no network writes). Re-run with --apply to migrate.\n");
+    process.stdout.write("Dry-run complete (no writes). Re-run with --apply (and --billing-db for renewals) to migrate.\n");
     return;
   }
 
@@ -328,11 +447,14 @@ async function main() {
     cfAccessClientId: process.env.CF_ACCESS_CLIENT_ID?.trim() || undefined,
     cfAccessClientSecret: process.env.CF_ACCESS_CLIENT_SECRET?.trim() || undefined,
     allowNoCfAccess: process.env.ALLOW_NO_CF_ACCESS === "1",
+    skipReadback: values["skip-readback"],
+    billingDbPath: values["billing-db"],
   });
 
   process.stdout.write(
     `Migration finished: primary=${result.migratedPrimary}/${plan.primary.length}, ` +
-      `grace=${result.migratedGrace}/${plan.grace.length}, errors=${result.errors.length}\n`,
+      `grace=${result.migratedGrace}/${plan.grace.length}, readback_ok=${result.verifiedReadback}, ` +
+      `billing_upserted=${result.billingUpserted}, errors=${result.errors.length}\n`,
   );
   if (result.errors.length > 0) {
     for (const e of result.errors) {

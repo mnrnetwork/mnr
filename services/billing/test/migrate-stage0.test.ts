@@ -3,8 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
+import { InvoiceService } from "../src/invoices.ts";
+import { FixedPriceFeed } from "../src/pricing.ts";
+import { MockProvisioner } from "../src/provisioning.ts";
+import { SqliteBillingStore } from "../src/store.ts";
+import { MockWalletRpc } from "../src/wallet.ts";
 // @ts-expect-error plain ESM .mjs CLI script tested directly
-import { applyStage0Migration, planStage0Migration } from "../../../tools/migrate-stage0-tokens.mjs";
+import { applyStage0Migration, planStage0Migration, seedBillingSqlite } from "../../../tools/migrate-stage0-tokens.mjs";
 
 const NOW = 1_750_000_000;
 
@@ -42,9 +47,9 @@ function makeStage0Db(): { dir: string; dbPath: string } {
   );
   // 2. Active Free/donated token with valid_until IS NULL (permanent in Stage 0)
   insert.run(2, Buffer.alloc(32, 0x22), null, null, "free", "active", null, NOW - 86_400);
-  // 3. Expired Pro token (should be skipped)
+  // 3. Expired Pro token (skipped from active KV, but included in billingTenants for renewal!)
   insert.run(3, Buffer.alloc(32, 0x33), null, null, "pro", "active", NOW - 10, NOW - 86_400);
-  // 4. Suspended token (skipped by default)
+  // 4. Suspended token (refused to prevent KV/TenantDO status desync)
   insert.run(4, Buffer.alloc(32, 0x44), null, null, "free", "suspended", null, NOW - 86_400);
   // 5. Active token with LAPSED grace window (primary migrated, old grace skipped)
   insert.run(
@@ -62,8 +67,8 @@ function makeStage0Db(): { dir: string; dbPath: string } {
   return { dir, dbPath };
 }
 
-describe("Stage 0 relay.db -> Stage 1 MNR_KV + TenantDO migration tool", () => {
-  it("plans primary + active grace records accurately, converts NULL valid_until, and skips expired/suspended", () => {
+describe("Stage 0 relay.db -> Stage 1 MNR_KV + TenantDO + billing.sqlite migration tool", () => {
+  it("plans primary + grace + billingTenants (including expired Pro for renewal) and drops suspended", () => {
     const { dir, dbPath } = makeStage0Db();
     try {
       const plan = planStage0Migration(dbPath, { nowSecs: NOW, nullValidDays: 3650 });
@@ -71,6 +76,8 @@ describe("Stage 0 relay.db -> Stage 1 MNR_KV + TenantDO migration tool", () => {
       expect(plan.skipped).toEqual({ suspended: 1, expired: 1, invalid: 0 });
       expect(plan.primary).toHaveLength(3);
       expect(plan.grace).toHaveLength(1);
+      // 3 active tenants + 1 expired Pro tenant eligible for renewal
+      expect(plan.billingTenants).toHaveLength(4);
 
       const p1 = plan.primary[0];
       expect(p1.tenant_id).toBe("s0_1");
@@ -95,8 +102,56 @@ describe("Stage 0 relay.db -> Stage 1 MNR_KV + TenantDO migration tool", () => {
     }
   });
 
-  it("executes KV-first -> /provision -> same-colo read-back with Access headers and enforces Access requirement", async () => {
+  it("H2: allows both active and expired migrated Stage 0 Pro tenants to renew via Stage 1 billing.sqlite", async () => {
     const { dir, dbPath } = makeStage0Db();
+    const billingDbPath = join(dir, "billing.sqlite");
+    try {
+      const plan = planStage0Migration(dbPath, { nowSecs: NOW });
+      const { upserted } = seedBillingSqlite(plan, billingDbPath);
+      expect(upserted).toBe(4);
+
+      let clock = NOW;
+      const store = new SqliteBillingStore(billingDbPath);
+      const wallet = new MockWalletRpc();
+      const provisioner = new MockProvisioner();
+      const service = new InvoiceService({
+        store,
+        wallet,
+        provisioner,
+        priceFeed: new FixedPriceFeed(150),
+        now: () => clock,
+        secret: new Uint8Array(32).fill(7),
+      });
+
+      try {
+        // 1. Active migrated Pro tenant (s0_1) creates and completes a renewal
+        const invActive = await service.createInvoice({ months: 1, renewTokenHash: "11".repeat(32) });
+        expect(invActive.renewOf).toBe("s0_1");
+        wallet.addTransfer(invActive.subaddrIndex, invActive.amountAtomic, 10, { timestamp: clock + 60 });
+        clock += 60;
+        await service.runWatcherPass();
+        expect(service.getInvoice(invActive.id)?.status).toBe("paid");
+        expect(store.getTenant("s0_1")?.validUntil).toBeGreaterThan(NOW + 50 * 86_400);
+
+        // 2. Expired migrated Pro tenant (s0_3) can ALSO renew cleanly
+        const invExpired = await service.createInvoice({ months: 1, renewTokenHash: "33".repeat(32) });
+        expect(invExpired.renewOf).toBe("s0_3");
+        wallet.addTransfer(invExpired.subaddrIndex, invExpired.amountAtomic, 10, { timestamp: clock + 60 });
+        clock += 60;
+        await service.runWatcherPass();
+        expect(service.getInvoice(invExpired.id)?.status).toBe("paid");
+        expect(store.getTenant("s0_3")?.validUntil).toBeGreaterThan(clock + 25 * 86_400);
+      } finally {
+        store.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("executes two-pass KV+DO writes then bulk read-back with backoff and billing.sqlite seed", async () => {
+    const { dir, dbPath } = makeStage0Db();
+    const billingDbPath = join(dir, "billing.sqlite");
     try {
       const plan = planStage0Migration(dbPath, { nowSecs: NOW });
 
@@ -113,6 +168,7 @@ describe("Stage 0 relay.db -> Stage 1 MNR_KV + TenantDO migration tool", () => {
 
       const kvStore = new Map<string, string>();
       const ops: string[] = [];
+      let readbackMissesLeft = 1; // Simulate transient global KV propagation lag on 1st readback
       const fakeFetch: typeof fetch = async (input, init) => {
         const url = String(input);
         const headers = new Headers(init?.headers);
@@ -133,6 +189,10 @@ describe("Stage 0 relay.db -> Stage 1 MNR_KV + TenantDO migration tool", () => {
         if (url.includes("/kv/")) {
           expect(headers.get("cf-access-client-id")).toBe("acc-id");
           expect(headers.get("cf-access-client-secret")).toBe("acc-sec");
+          if (readbackMissesLeft > 0) {
+            readbackMissesLeft -= 1;
+            return new Response(null, { status: 404 });
+          }
           const key = decodeURIComponent(url.split("/kv/")[1]!);
           const val = kvStore.get(key);
           ops.push(`readback:${key.slice(0, 12)}`);
@@ -149,20 +209,18 @@ describe("Stage 0 relay.db -> Stage 1 MNR_KV + TenantDO migration tool", () => {
         edgeServiceToken: "svc-tok",
         cfAccessClientId: "acc-id",
         cfAccessClientSecret: "acc-sec",
+        billingDbPath,
         fetchImpl: fakeFetch,
-        readbackDelayMs: 0,
+        readbackBackoffMs: [0, 0],
       });
 
       expect(res.errors).toEqual([]);
       expect(res.migratedPrimary).toBe(3);
       expect(res.migratedGrace).toBe(1);
-      // Verify KV-first -> /provision -> same-colo read-back ordering for s0_1
-      expect(ops.slice(0, 3)).toEqual([
-        "kv.put:tok:11111111",
-        "provision:s0_1",
-        "readback:tok:11111111",
-      ]);
-      // Grace entry writes KV + verifies read-back without calling /provision
+      expect(res.verifiedReadback).toBe(4);
+      expect(res.billingUpserted).toBe(4);
+      // Pass 1 writes KV-first then /provision before bulk read-back pass starts
+      expect(ops.slice(0, 2)).toEqual(["kv.put:tok:11111111", "provision:s0_1"]);
       expect(kvStore.has(`tok:${"aa".repeat(32)}`)).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
