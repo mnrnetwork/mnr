@@ -20,7 +20,7 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 getrandom = "0.4.3"
 mnr-core = { path = "../core", version = "0.1.8" }
 moka = { version = "0.12", features = ["future"] }
-parking_lot = "0.12"
+parking_lot = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "socks", "stream"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
